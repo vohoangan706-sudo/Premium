@@ -436,6 +436,8 @@ function UI.Dropdown(page, text, options, default, callback)
 		end
 	end
 
+	local function build()
+	list.Size = UDim2.new(1, -24, 0, #options * ITEM)
 	for _, opt in ipairs(options) do
 		local o = Instance.new("TextButton")
 		o.Size = UDim2.new(1, 0, 0, ITEM)
@@ -459,9 +461,26 @@ function UI.Dropdown(page, text, options, default, callback)
 			if callback then task.spawn(callback, opt) end
 		end))
 	end
+	end
+	build()
 	paintSelected()
 	track(head.MouseButton1Click:Connect(function() setOpen(not open) end))
-	return { Get = function() return selected end }
+	return {
+		Get = function() return selected end,
+		-- replace the option list (used by the player list and the saved places)
+		Refresh = function(newOptions, keep)
+			for _, c in ipairs(list:GetChildren()) do
+				if c:IsA("TextButton") then c:Destroy() end
+			end
+			items, options, open = {}, newOptions, false
+			selected = keep or newOptions[1]
+			f.Size = UDim2.new(1, -6, 0, HEAD)
+			headStroke.Transparency = 1
+			setText()
+			build()
+			paintSelected()
+		end,
+	}
 end
 
 -- tabs ------------------------------------------------------------------------
@@ -514,7 +533,7 @@ local dash = UI.AddTab("Dashboard")
 UI.AddTab("Main")
 local combat = UI.AddTab("Combat")
 UI.AddTab("Movement")
-UI.AddTab("Teleport")
+local tele = UI.AddTab("Teleport")
 UI.AddTab("Limited emote")
 local misc = UI.AddTab("Misc")
 
@@ -2206,6 +2225,161 @@ do
 	end
 end
 
+-- TELEPORT (Teleport tab) --------------------------------------------------------
+local TP = {}
+do
+	local StarterGui = game:GetService("StarterGui")
+	local HttpSvc = game:GetService("HttpService")
+	local FILE = "AetherfinixLocations.json"
+
+	-- Fixed map positions. Fill these in (or set getgenv().AetherLoc = { ["Death counter"] = Vector3.new(x, y, z) } before running).
+	-- "Void", "Deepvoid" and "Safe zone" need no coordinates: they use your current X/Z with a fixed height.
+	local FIXED = {
+		-- ["Death counter"] = Vector3.new(0, 0, 0),
+		-- ["Atomic upper"]  = Vector3.new(0, 0, 0),
+		-- ["Baseplate"]     = Vector3.new(0, 0, 0),
+	}
+	local NAMES = { "Death counter", "Void (-500y)", "Deepvoid (-10000y)", "Atomic upper", "Baseplate", "Safe zone (500y)" }
+
+	local function notify(text)
+		pcall(function() StarterGui:SetCore("SendNotification", { Title = "Aetherfinix", Text = text, Duration = 4 }) end)
+	end
+	local function hrp()
+		local c = me.Character
+		return c and c:FindFirstChild("HumanoidRootPart")
+	end
+	local function tpTo(pos)
+		local r = hrp()
+		if not r then return end
+		r.CFrame = CFrame.new(pos)
+		r.AssemblyLinearVelocity = Vector3.zero
+		r.AssemblyAngularVelocity = Vector3.zero
+	end
+
+	local plat
+	local function goTo(name)
+		local r = hrp()
+		if not r then return end
+		local p = r.Position
+		if name == "Void (-500y)" then
+			tpTo(Vector3.new(p.X, -500, p.Z))
+		elseif name == "Deepvoid (-10000y)" then
+			tpTo(Vector3.new(p.X, -10000, p.Z))
+		elseif name == "Safe zone (500y)" then
+			if not plat or not plat.Parent then
+				plat = Instance.new("Part")
+				plat.Name = "AetherSafeZone"
+				plat.Anchored, plat.CanCollide = true, true
+				plat.Size = Vector3.new(24, 2, 24)
+				plat.Color = GOLD
+				plat.Material = Enum.Material.SmoothPlastic
+			end
+			plat.CFrame = CFrame.new(p.X, 497, p.Z)
+			plat.Parent = workspace
+			tpTo(Vector3.new(p.X, 500.5, p.Z))
+		else
+			local pos = FIXED[name] or (getgenv().AetherLoc and getgenv().AetherLoc[name])
+			if pos then tpTo(pos) else notify(name .. ": no position set yet") end
+		end
+	end
+
+	-- selection bar + "Get tool" ----------------------------------------------------
+	local tools = {}
+	UI.Section(tele, "Locations")
+	local locDD = UI.Dropdown(tele, "Location", NAMES, NAMES[1], nil)
+	UI.Button(tele, "Get tool", function()
+		local name = locDD.Get()
+		local bp = me:FindFirstChildOfClass("Backpack")
+		if not bp then return end
+		local toolName = "TP - " .. name
+		if bp:FindFirstChild(toolName) or (me.Character and me.Character:FindFirstChild(toolName)) then
+			notify("You already have " .. toolName)
+			return
+		end
+		local t = Instance.new("Tool")
+		t.Name, t.RequiresHandle, t.CanBeDropped = toolName, false, false
+		t.ToolTip = "Teleports you to " .. name
+		t.Activated:Connect(function() goTo(name) end)
+		t.Parent = bp
+		tools[#tools + 1] = t
+	end)
+
+	-- save / load -------------------------------------------------------------------
+	local saved = {}
+	pcall(function()
+		if isfile and isfile(FILE) then saved = HttpSvc:JSONDecode(readfile(FILE)) end
+	end)
+	local function persist()
+		pcall(function() if writefile then writefile(FILE, HttpSvc:JSONEncode(saved)) end end)
+	end
+	local function savedNames()
+		local n = {}
+		for k in pairs(saved) do n[#n + 1] = k end
+		table.sort(n)
+		if #n == 0 then n[1] = "(none saved)" end
+		return n
+	end
+
+	UI.Section(tele, "Save location")
+	local nameRow = row(tele, 36)
+	local nameBox = Instance.new("TextBox")
+	nameBox.Size, nameBox.Position = UDim2.new(1, -24, 1, 0), UDim2.new(0, 12, 0, 0)
+	nameBox.BackgroundTransparency = 1
+	nameBox.PlaceholderText, nameBox.PlaceholderColor3 = "Location name...", SUBTEXT
+	nameBox.Text, nameBox.TextColor3, nameBox.TextSize, nameBox.Font = "", TEXT, 13, FONT
+	nameBox.TextXAlignment = Enum.TextXAlignment.Left
+	nameBox.ClearTextOnFocus = false
+	nameBox.Parent = nameRow
+
+	local savedDD
+	UI.Button(tele, "Save", function()
+		local r = hrp()
+		if not r then return end
+		local name = nameBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+		if name == "" then
+			local n = 0
+			for _ in pairs(saved) do n += 1 end
+			name = "Place " .. (n + 1)
+		end
+		local p = r.Position
+		saved[name] = { p.X, p.Y, p.Z }
+		persist()
+		savedDD.Refresh(savedNames(), name)
+		nameBox.Text = ""
+		notify("Saved: " .. name)
+	end)
+	UI.Button(tele, "Load", function()
+		local v = saved[savedDD.Get()]
+		if v then tpTo(Vector3.new(v[1], v[2], v[3])) else notify("Pick a saved place first") end
+	end)
+	savedDD = UI.Dropdown(tele, "Saved places", savedNames(), nil, nil)
+
+	-- teleport to a player ----------------------------------------------------------
+	local function playerNames()
+		local n = {}
+		for _, pl in ipairs(Players:GetPlayers()) do
+			if pl ~= me then n[#n + 1] = pl.Name end
+		end
+		table.sort(n)
+		if #n == 0 then n[1] = "(no players)" end
+		return n
+	end
+	UI.Section(tele, "Players")
+	local plrDD = UI.Dropdown(tele, "Teleport to", playerNames(), nil, function(name)
+		local pl = Players:FindFirstChild(name)
+		local tr = pl and pl.Character and pl.Character:FindFirstChild("HumanoidRootPart")
+		if tr then tpTo((tr.CFrame * CFrame.new(0, 0, 3)).Position) else notify("That player has no character") end
+	end)
+	local function refreshPlayers() plrDD.Refresh(playerNames()) end
+	track(Players.PlayerAdded:Connect(refreshPlayers))
+	track(Players.PlayerRemoving:Connect(function() task.defer(refreshPlayers) end))
+
+	TP.stop = function()
+		for _, t in ipairs(tools) do pcall(function() t:Destroy() end) end
+		if plat then pcall(function() plat:Destroy() end) end
+	end
+end
+
 -- FPS BOOST (Misc tab) -----------------------------------------------------------
 -- Logic from the attached FPS boost script (UI removed), split into toggles. Everything is reversible.
 --   Max = exactly the attached script: effects off + sounds muted + map folders hidden (also Thrown / Preload)
@@ -2363,6 +2537,7 @@ end))
 getgenv().AetherStop = function()
 	pcall(DS.stop)
 	pcall(FPS.stop)
+	pcall(TP.stop)
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	conns = {}
 	if gui then gui:Destroy() end
