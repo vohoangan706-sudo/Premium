@@ -516,7 +516,7 @@ local combat = UI.AddTab("Combat")
 UI.AddTab("Movement")
 UI.AddTab("Teleport")
 UI.AddTab("Limited emote")
-UI.AddTab("Misc")
+local misc = UI.AddTab("Misc")
 
 -- dashboard ---------------------------------------------------------------------
 UI.Section(dash, "Connection")
@@ -2206,6 +2206,144 @@ do
 	end
 end
 
+-- FPS BOOST (Misc tab) -----------------------------------------------------------
+-- Logic from the attached FPS boost script (UI removed), split into toggles. Everything is reversible.
+--   Max = exactly the attached script: effects off + sounds muted + map folders hidden (also Thrown / Preload)
+local FPS = {}
+do
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	local Lighting = game:GetService("Lighting")
+
+	local FX = { "ParticleEmitter", "Trail", "Beam", "Fire", "Smoke", "Sparkles", "Explosion" }
+	local MAPN = { Built = true, Benchs = true, ["Floor/Roads"] = true, GrassBottom = true, GrassTop = true,
+		Stuff = true, Trash = true, Trees = true, Grass = true, Walls = true, Tunnel = true }
+	local EXTRAN = { Thrown = true, Preload = true }     -- only hidden by "Max"
+	local LIGHTFX = { "BloomEffect", "BlurEffect", "SunRaysEffect", "ColorCorrectionEffect", "DepthOfFieldEffect" }
+
+	local flags = { max = false, effects = false, sounds = false, map = false, light = false }
+	local function want(cat)
+		if cat == "extra" then return flags.max end
+		if cat == "light" then return flags.light end
+		return flags[cat] or flags.max
+	end
+
+	local store = ReplicatedStorage:FindFirstChild("AetherHidden") or Instance.new("Folder")
+	store.Name = "AetherHidden"
+	store.Parent = ReplicatedStorage
+
+	local CATS = { "effects", "sounds", "map", "extra" }
+	local rec, active = {}, {}
+	for _, c in ipairs(CATS) do rec[c], active[c] = {}, false end
+	rec.light, active.light = {}, false
+	local lightShadows
+	UI.Section(misc, "Fps boost")
+
+	local function isFx(i)
+		for _, c in ipairs(FX) do if i:IsA(c) then return true end end
+		return false
+	end
+
+	local function apply(cat, i)
+		if not i or not i.Parent or i:IsDescendantOf(store) then return end
+		if cat == "effects" then
+			if isFx(i) and i.Enabled and rec.effects[i] == nil then
+				rec.effects[i] = true
+				i.Enabled = false
+			end
+		elseif cat == "sounds" then
+			if i:IsA("Sound") and i.Volume > 0 and rec.sounds[i] == nil then
+				rec.sounds[i] = i.Volume
+				i.Volume = 0
+			end
+		else -- map / extra
+			local names = (cat == "map") and MAPN or EXTRAN
+			if (i:IsA("Folder") or i:IsA("Model")) and names[i.Name] and rec[cat][i] == nil then
+				rec[cat][i] = i.Parent
+				task.defer(function()
+					if active[cat] and i.Parent and rec[cat][i] then i.Parent = store end
+				end)
+			end
+		end
+	end
+
+	local function restore(cat)
+		for i, v in pairs(rec[cat]) do
+			pcall(function()
+				if cat == "effects" then
+					if i.Parent then i.Enabled = true end
+				elseif cat == "sounds" then
+					if i.Parent then i.Volume = v end
+				elseif cat == "light" then
+					if i.Parent then
+						if i:IsA("Atmosphere") then i.Density = v else i.Enabled = true end
+					end
+				else
+					if v and v.Parent then i.Parent = v end
+				end
+			end)
+		end
+		rec[cat] = {}
+		if cat == "light" and lightShadows ~= nil then
+			pcall(function() Lighting.GlobalShadows = lightShadows end)
+			lightShadows = nil
+		end
+	end
+
+	local conn
+	local function onAdded(i)
+		for _, cat in ipairs(CATS) do
+			if active[cat] then apply(cat, i) end
+		end
+	end
+
+	local function sync()
+		local any = false
+		for _, cat in ipairs(CATS) do
+			local w = want(cat)
+			if w and not active[cat] then
+				active[cat] = true
+				for _, d in ipairs(workspace:GetDescendants()) do apply(cat, d) end
+			elseif not w and active[cat] then
+				active[cat] = false
+				restore(cat)
+			end
+			any = any or active[cat]
+		end
+		-- lighting is separate: it only touches Lighting, not the workspace
+		if want("light") and not active.light then
+			active.light = true
+			lightShadows = Lighting.GlobalShadows
+			Lighting.GlobalShadows = false
+			for _, d in ipairs(Lighting:GetChildren()) do
+				for _, c in ipairs(LIGHTFX) do
+					if d:IsA(c) and d.Enabled then rec.light[d] = true d.Enabled = false end
+				end
+				if d:IsA("Atmosphere") and rec.light[d] == nil then rec.light[d] = d.Density d.Density = 0 end
+			end
+		elseif not want("light") and active.light then
+			active.light = false
+			restore("light")
+		end
+		if any and not conn then
+			conn = workspace.DescendantAdded:Connect(onAdded)
+		elseif not any and conn then
+			conn:Disconnect()
+			conn = nil
+		end
+	end
+
+	FPS.stop = function()
+		for k in pairs(flags) do flags[k] = false end
+		sync()
+	end
+
+	UI.Toggle(misc, "1. Max (everything below + hide Thrown)", false, function(on) flags.max = on sync() end)
+	UI.Toggle(misc, "2. Disable effects (particles, trails, beams)", false, function(on) flags.effects = on sync() end)
+	UI.Toggle(misc, "3. Mute all sounds", false, function(on) flags.sounds = on sync() end)
+	UI.Toggle(misc, "4. Hide map (trees, grass, walls, trash)", false, function(on) flags.map = on sync() end)
+	UI.Toggle(misc, "5. Simple lighting (no shadows / bloom / blur)", false, function(on) flags.light = on sync() end)
+end
+
 selectTab("Dashboard")
 
 -- minimize / close ---------------------------------------------------------------
@@ -2224,6 +2362,7 @@ end))
 
 getgenv().AetherStop = function()
 	pcall(DS.stop)
+	pcall(FPS.stop)
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	conns = {}
 	if gui then gui:Destroy() end
