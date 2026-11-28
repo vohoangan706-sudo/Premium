@@ -1,0 +1,2234 @@
+-- Tsb toolkit - Aetherfinix
+-- Empty shell: window, sidebar tabs, search, welcome card, and a small component kit
+-- (Button / Toggle / Slider / Dropdown / Section / Card). Nothing is wired up yet.
+-- Black and gold theme. UNTESTED in Roblox.
+
+if getgenv().AetherStop then pcall(getgenv().AetherStop) end
+
+local Players          = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local RunService         = game:GetService("RunService")
+local Stats              = game:GetService("Stats")
+local MarketplaceService = game:GetService("MarketplaceService")
+local HttpService        = game:GetService("HttpService")
+local me               = Players.LocalPlayer
+
+-- theme ---------------------------------------------------------------------
+local BG        = Color3.fromRGB(10, 10, 10)      -- window
+local SIDE      = Color3.fromRGB(14, 13, 9)       -- sidebar
+local ROW       = Color3.fromRGB(24, 20, 8)       -- cards / rows
+local FILL      = Color3.fromRGB(62, 48, 8)       -- active tab / buttons
+local GOLD      = Color3.fromRGB(235, 190, 30)
+local GOLD_DIM  = Color3.fromRGB(190, 150, 35)
+local TEXT      = Color3.fromRGB(240, 232, 205)
+local SUBTEXT   = Color3.fromRGB(150, 135, 90)
+local FONT      = Enum.Font.GothamMedium
+local FONT_B    = Enum.Font.GothamBold
+local RED       = Color3.fromRGB(235, 60, 60)
+
+local TITLE = "Tsb toolkit - Aetherfinix"
+local W, H, TOP, SIDE_W = 480, 300, 44, 150
+
+local conns = {}
+local function track(c) conns[#conns + 1] = c return c end
+
+local function round(o, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = o
+	return c
+end
+local function stroke(o, color, th, tr)
+	local s = Instance.new("UIStroke")
+	s.Color, s.Thickness, s.Transparency = color, th or 1, tr or 0
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = o
+	return s
+end
+local function label(parent, text, size, color, font, xa)
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Text, l.TextSize, l.TextColor3, l.Font = text, size, color or TEXT, font or FONT
+	l.TextXAlignment = xa or Enum.TextXAlignment.Left
+	l.Parent = parent
+	return l
+end
+
+-- gui -----------------------------------------------------------------------
+local gui = Instance.new("ScreenGui")
+gui.Name, gui.ResetOnSpawn, gui.IgnoreGuiInset = "AetherfinixToolkit", false, true
+if not pcall(function() gui.Parent = game:GetService("CoreGui") end) or not gui.Parent then
+	gui.Parent = me:WaitForChild("PlayerGui")
+end
+
+local main = Instance.new("Frame")
+main.Size = UDim2.new(0, W, 0, H)
+main.Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2)
+main.BackgroundColor3 = BG
+main.BorderSizePixel = 0
+main.ClipsDescendants = true
+main.Parent = gui
+round(main, 12)
+stroke(main, GOLD_DIM, 1, 0.35)
+
+-- title bar (drag handle) ---------------------------------------------------
+local bar = Instance.new("Frame")
+bar.Size = UDim2.new(1, 0, 0, TOP)
+bar.BackgroundTransparency = 1
+bar.Parent = main
+
+local logo = Instance.new("TextLabel")
+logo.Size, logo.Position = UDim2.new(0, 24, 0, 24), UDim2.new(0, 14, 0, 10)
+logo.BackgroundColor3 = GOLD
+logo.Text, logo.TextSize, logo.TextColor3, logo.Font = "A", 15, BG, FONT_B
+logo.Parent = bar
+round(logo, 6)
+
+local title = label(bar, TITLE, 14, TEXT, FONT_B)
+title.Size, title.Position = UDim2.new(1, -140, 0, 18), UDim2.new(0, 46, 0, 6)
+local sub = label(bar, "v1.0", 10, SUBTEXT)
+sub.Size, sub.Position = UDim2.new(1, -140, 0, 12), UDim2.new(0, 46, 0, 24)
+
+local function barButton(text, xOff)
+	local b = Instance.new("TextButton")
+	b.Size, b.Position = UDim2.new(0, 24, 0, 24), UDim2.new(1, xOff, 0, 10)
+	b.BackgroundTransparency = 1
+	b.Text, b.TextSize, b.TextColor3, b.Font = text, 16, GOLD_DIM, FONT_B
+	b.AutoButtonColor = false
+	b.Parent = bar
+	return b
+end
+local closeBtn = barButton("x", -34)
+local minBtn   = barButton("-", -62)
+
+local div = Instance.new("Frame")
+div.Size, div.Position = UDim2.new(1, 0, 0, 1), UDim2.new(0, 0, 0, TOP)
+div.BackgroundColor3, div.BackgroundTransparency, div.BorderSizePixel = GOLD_DIM, 0.75, 0
+div.Parent = main
+
+-- drag (mouse + touch) from the title bar only
+do
+	local dragging, startPos, startInput
+	track(bar.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging, startInput, startPos = true, i.Position, main.Position
+		end
+	end))
+	track(UserInputService.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - startInput
+			main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end))
+	track(UserInputService.InputEnded:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end))
+end
+
+-- body: sidebar + content -----------------------------------------------------
+local body = Instance.new("Frame")
+body.Size, body.Position = UDim2.new(1, 0, 1, -TOP - 1), UDim2.new(0, 0, 0, TOP + 1)
+body.BackgroundTransparency = 1
+body.Parent = main
+
+local side = Instance.new("Frame")
+side.Size = UDim2.new(0, SIDE_W, 1, 0)
+side.BackgroundColor3 = SIDE
+side.BorderSizePixel = 0
+side.Parent = body
+local sideLine = Instance.new("Frame")
+sideLine.Size, sideLine.Position = UDim2.new(0, 1, 1, 0), UDim2.new(1, -1, 0, 0)
+sideLine.BackgroundColor3, sideLine.BackgroundTransparency, sideLine.BorderSizePixel = GOLD_DIM, 0.75, 0
+sideLine.Parent = side
+
+-- search box
+local search = Instance.new("TextBox")
+search.Size, search.Position = UDim2.new(1, -20, 0, 28), UDim2.new(0, 10, 0, 10)
+search.BackgroundColor3, search.BorderSizePixel = ROW, 0
+search.PlaceholderText, search.PlaceholderColor3 = "Search...", SUBTEXT
+search.Text, search.TextSize, search.TextColor3, search.Font = "", 12, TEXT, FONT
+search.TextXAlignment = Enum.TextXAlignment.Left
+search.ClearTextOnFocus = false
+search.Parent = side
+round(search, 8)
+stroke(search, GOLD_DIM, 1, 0.7)
+local sPad = Instance.new("UIPadding")
+sPad.PaddingLeft = UDim.new(0, 10)
+sPad.Parent = search
+
+local tabHolder = Instance.new("ScrollingFrame")
+tabHolder.Size, tabHolder.Position = UDim2.new(1, -20, 1, -118), UDim2.new(0, 10, 0, 48)
+tabHolder.BackgroundTransparency, tabHolder.BorderSizePixel = 1, 0
+tabHolder.ScrollBarThickness, tabHolder.ScrollBarImageColor3 = 2, GOLD_DIM
+tabHolder.CanvasSize, tabHolder.AutomaticCanvasSize = UDim2.new(), Enum.AutomaticSize.Y
+tabHolder.Parent = side
+local tabList = Instance.new("UIListLayout")
+tabList.Padding = UDim.new(0, 4)
+tabList.Parent = tabHolder
+
+-- user card (bottom of sidebar)
+local user = Instance.new("Frame")
+user.Size, user.Position = UDim2.new(1, -20, 0, 44), UDim2.new(0, 10, 1, -54)
+user.BackgroundColor3, user.BorderSizePixel = ROW, 0
+user.Parent = side
+round(user, 8)
+local av = Instance.new("ImageLabel")
+av.Size, av.Position = UDim2.new(0, 30, 0, 30), UDim2.new(0, 7, 0, 7)
+av.BackgroundColor3, av.BorderSizePixel = FILL, 0
+av.Parent = user
+round(av, 15)
+task.spawn(function()
+	local ok, img = pcall(function()
+		return Players:GetUserThumbnailAsync(me.UserId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size100x100)
+	end)
+	if ok and av.Parent then av.Image = img end
+end)
+local uName = label(user, me.DisplayName, 12, TEXT, FONT_B)
+uName.Size, uName.Position = UDim2.new(1, -46, 0, 16), UDim2.new(0, 44, 0, 6)
+uName.TextTruncate = Enum.TextTruncate.AtEnd
+local uTag = label(user, "@" .. me.Name, 10, SUBTEXT)
+uTag.Size, uTag.Position = UDim2.new(1, -46, 0, 14), UDim2.new(0, 44, 0, 23)
+uTag.TextTruncate = Enum.TextTruncate.AtEnd
+
+-- content area
+local content = Instance.new("Frame")
+content.Size, content.Position = UDim2.new(1, -SIDE_W, 1, 0), UDim2.new(0, SIDE_W, 0, 0)
+content.BackgroundTransparency = 1
+content.Parent = body
+
+local header = label(content, "", 10, SUBTEXT, FONT_B)
+header.Size, header.Position = UDim2.new(1, -28, 0, 14), UDim2.new(0, 14, 0, 10)
+
+-- component kit ---------------------------------------------------------------
+local UI = {}
+
+local function newPage()
+	local p = Instance.new("ScrollingFrame")
+	p.Size, p.Position = UDim2.new(1, -20, 1, -34), UDim2.new(0, 10, 0, 30)
+	p.BackgroundTransparency, p.BorderSizePixel = 1, 0
+	p.ScrollBarThickness, p.ScrollBarImageColor3 = 3, GOLD_DIM
+	p.CanvasSize, p.AutomaticCanvasSize = UDim2.new(), Enum.AutomaticSize.Y
+	p.Visible = false
+	p.Parent = content
+	local l = Instance.new("UIListLayout")
+	l.Padding = UDim.new(0, 6)
+	l.Parent = p
+	return p
+end
+
+local function row(page, h)
+	local f = Instance.new("Frame")
+	f.Size = UDim2.new(1, -6, 0, h or 40)
+	f.BackgroundColor3, f.BorderSizePixel = ROW, 0
+	f.ClipsDescendants = true
+	f.Parent = page
+	round(f, 8)
+	stroke(f, GOLD_DIM, 1, 0.8)
+	return f
+end
+
+function UI.Section(page, text)
+	-- a header bar above a group of rows: gold accent on the left, title in gold
+	local f = Instance.new("Frame")
+	f.Size = UDim2.new(1, -6, 0, 26)
+	f.BackgroundColor3, f.BorderSizePixel = FILL, 0
+	f.Parent = page
+	round(f, 8)
+	local accent = Instance.new("Frame")
+	accent.Size, accent.Position = UDim2.new(0, 3, 1, -12), UDim2.new(0, 8, 0, 6)
+	accent.BackgroundColor3, accent.BorderSizePixel = GOLD, 0
+	accent.Parent = f
+	round(accent, 2)
+	local l = label(f, string.upper(text), 11, GOLD, FONT_B)
+	l.Size, l.Position = UDim2.new(1, -30, 1, 0), UDim2.new(0, 20, 0, 0)
+	return f
+end
+
+function UI.Card(page, titleText, descText)
+	local f = row(page, 52)
+	local t = label(f, titleText, 13, TEXT, FONT_B)
+	t.Size, t.Position = UDim2.new(1, -24, 0, 18), UDim2.new(0, 12, 0, 8)
+	local d = label(f, descText or "", 11, SUBTEXT)
+	d.Size, d.Position = UDim2.new(1, -24, 0, 16), UDim2.new(0, 12, 0, 27)
+	return f
+end
+
+-- label on the left, live value on the right
+function UI.Stat(page, text)
+	local f = row(page, 32)
+	local l = label(f, text, 13, SUBTEXT)
+	l.Size, l.Position = UDim2.new(0.5, -12, 1, 0), UDim2.new(0, 12, 0, 0)
+	local v = label(f, "...", 13, TEXT, FONT_B, Enum.TextXAlignment.Right)
+	v.Size, v.Position = UDim2.new(0.5, -12, 1, 0), UDim2.new(0.5, 0, 0, 0)
+	v.TextTruncate = Enum.TextTruncate.AtEnd
+	return function(text_, color) v.Text = tostring(text_) v.TextColor3 = color or TEXT end
+end
+
+function UI.Button(page, text, callback)
+	local f = row(page, 36)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, 0, 1, 0)
+	b.BackgroundTransparency = 1
+	b.Text, b.TextSize, b.TextColor3, b.Font = text, 13, GOLD, FONT_B
+	b.AutoButtonColor = false
+	b.Parent = f
+	track(b.MouseButton1Click:Connect(function()
+		TweenService:Create(f, TweenInfo.new(0.1), { BackgroundColor3 = FILL }):Play()
+		task.delay(0.12, function()
+			if f.Parent then TweenService:Create(f, TweenInfo.new(0.2), { BackgroundColor3 = ROW }):Play() end
+		end)
+		if callback then task.spawn(callback) end
+	end))
+	return b
+end
+
+function UI.Toggle(page, text, default, callback)
+	local f = row(page, 36)
+	local l = label(f, text, 13, TEXT)
+	l.Size, l.Position = UDim2.new(1, -70, 1, 0), UDim2.new(0, 12, 0, 0)
+	local sw = Instance.new("TextButton")
+	sw.Size, sw.Position = UDim2.new(0, 38, 0, 20), UDim2.new(1, -50, 0.5, -10)
+	sw.BackgroundColor3, sw.BorderSizePixel, sw.Text, sw.AutoButtonColor = FILL, 0, "", false
+	sw.Parent = f
+	round(sw, 10)
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.new(0, 14, 0, 14)
+	knob.BorderSizePixel = 0
+	knob.Parent = sw
+	round(knob, 7)
+	local state = default and true or false
+	local function paint(anim)
+		local goal = {
+			Position = state and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7),
+		}
+		knob.BackgroundColor3 = state and BG or GOLD_DIM
+		sw.BackgroundColor3 = state and GOLD or FILL
+		if anim then TweenService:Create(knob, TweenInfo.new(0.15), goal):Play() else knob.Position = goal.Position end
+	end
+	paint(false)
+	track(sw.MouseButton1Click:Connect(function()
+		state = not state
+		paint(true)
+		if callback then task.spawn(callback, state) end
+	end))
+	return { Get = function() return state end }
+end
+
+function UI.Slider(page, text, min, max, default, callback)
+	local f = row(page, 48)
+	local l = label(f, text, 13, TEXT)
+	l.Size, l.Position = UDim2.new(1, -90, 0, 18), UDim2.new(0, 12, 0, 6)
+	-- the number is a text box: type ANY number (it is not limited to the slider's range)
+	local val = Instance.new("TextBox")
+	val.Size, val.Position = UDim2.new(0, 64, 0, 20), UDim2.new(1, -76, 0, 5)
+	val.BackgroundColor3, val.BorderSizePixel = FILL, 0
+	val.TextSize, val.TextColor3, val.Font = 12, GOLD, FONT_B
+	val.TextXAlignment = Enum.TextXAlignment.Center
+	val.ClearTextOnFocus = false
+	val.Parent = f
+	round(val, 5)
+	local valStroke = stroke(val, GOLD, 1, 1)
+	track(val.Focused:Connect(function() TweenService:Create(valStroke, TweenInfo.new(0.15), { Transparency = 0.2 }):Play() end))
+	local track_ = Instance.new("TextButton")
+	track_.Size, track_.Position = UDim2.new(1, -24, 0, 6), UDim2.new(0, 12, 0, 34)
+	track_.BackgroundColor3, track_.BorderSizePixel, track_.Text, track_.AutoButtonColor = FILL, 0, "", false
+	track_.Parent = f
+	round(track_, 3)
+	local fill = Instance.new("Frame")
+	fill.BackgroundColor3, fill.BorderSizePixel = GOLD, 0
+	fill.Parent = track_
+	round(fill, 3)
+	local value = math.clamp(default or min, min, max)
+	local function show(v)
+		if v == math.floor(v) then return tostring(v) end
+		return string.format("%.3f", v):gsub("0+$", ""):gsub("%.$", "")
+	end
+	-- raw = true: keep the exact number that was typed (no rounding, no clamping)
+	local function set(v, fire, raw)
+		value = raw and v or math.clamp(math.floor(v + 0.5), min, max)
+		fill.Size = UDim2.new(math.clamp((value - min) / math.max(max - min, 1), 0, 1), 0, 1, 0)
+		val.Text = show(value)
+		if fire and callback then task.spawn(callback, value) end
+	end
+	set(value, false)
+	track(val.FocusLost:Connect(function()
+		TweenService:Create(valStroke, TweenInfo.new(0.15), { Transparency = 1 }):Play()
+		local n = tonumber(val.Text)
+		if n and n == n and n ~= math.huge and n ~= -math.huge then set(n, true, true) else val.Text = show(value) end
+	end))
+	local dragging = false
+	local function fromInput(pos)
+		local a = math.clamp((pos.X - track_.AbsolutePosition.X) / math.max(track_.AbsoluteSize.X, 1), 0, 1)
+		set(min + (max - min) * a, true)
+	end
+	track(track_.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			fromInput(i.Position)
+		end
+	end))
+	track(UserInputService.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			fromInput(i.Position)
+		end
+	end))
+	track(UserInputService.InputEnded:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end))
+	return { Get = function() return value end, Set = function(v) set(v, false, true) end }
+end
+
+function UI.Dropdown(page, text, options, default, callback)
+	local HEAD, ITEM = 36, 26
+	local f = row(page, HEAD)
+	local l = label(f, text, 13, TEXT)
+	l.Size, l.Position = UDim2.new(0.5, -12, 0, HEAD), UDim2.new(0, 12, 0, 0)
+	local head = Instance.new("TextButton")
+	head.Size, head.Position = UDim2.new(0.5, -12, 0, 24), UDim2.new(0.5, 0, 0, 6)
+	head.BackgroundColor3, head.BorderSizePixel = FILL, 0
+	head.TextSize, head.TextColor3, head.Font, head.AutoButtonColor = 12, GOLD, FONT_B, false
+	head.Parent = f
+	round(head, 6)
+	local headStroke = stroke(head, GOLD, 1, 1)
+	local selected = default or options[1]
+	local open = false
+	local function setText() head.Text = tostring(selected) .. (open and "  ^" or "  v") end
+	setText()
+	local list = Instance.new("Frame")
+	list.Size, list.Position = UDim2.new(1, -24, 0, #options * ITEM), UDim2.new(0, 12, 0, HEAD + 2)
+	list.BackgroundTransparency = 1
+	list.Parent = f
+	local ll = Instance.new("UIListLayout")
+	ll.Parent = list
+
+	local SLIDE = TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+	local FADE  = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local items = {}
+
+	local function paintSelected()
+		for opt, o in pairs(items) do
+			o.TextColor3 = (opt == selected) and GOLD or TEXT
+			o.Font = (opt == selected) and FONT_B or FONT
+		end
+	end
+
+	-- open / close: the row slides to its new height, the header outline fades, and the options fade in one after another
+	local function setOpen(state)
+		open = state
+		setText()
+		TweenService:Create(f, SLIDE, { Size = UDim2.new(1, -6, 0, open and (HEAD + 4 + #options * ITEM) or HEAD) }):Play()
+		TweenService:Create(headStroke, FADE, { Transparency = open and 0.2 or 1 }):Play()
+		for i, opt in ipairs(options) do
+			local o = items[opt]
+			if open then
+				o.TextTransparency = 1
+				task.delay((i - 1) * 0.04, function()
+					if open and o.Parent then TweenService:Create(o, FADE, { TextTransparency = 0 }):Play() end
+				end)
+			else
+				TweenService:Create(o, FADE, { TextTransparency = 1 }):Play()
+			end
+		end
+	end
+
+	for _, opt in ipairs(options) do
+		local o = Instance.new("TextButton")
+		o.Size = UDim2.new(1, 0, 0, ITEM)
+		o.BackgroundColor3, o.BackgroundTransparency, o.BorderSizePixel = FILL, 1, 0
+		o.Text, o.TextSize, o.TextColor3, o.Font = tostring(opt), 12, TEXT, FONT
+		o.TextXAlignment = Enum.TextXAlignment.Left
+		o.TextTransparency = 1
+		o.AutoButtonColor = false
+		o.Parent = list
+		round(o, 6)
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 8)
+		pad.Parent = o
+		items[opt] = o
+		track(o.MouseEnter:Connect(function() TweenService:Create(o, FADE, { BackgroundTransparency = 0.45 }):Play() end))
+		track(o.MouseLeave:Connect(function() TweenService:Create(o, FADE, { BackgroundTransparency = 1 }):Play() end))
+		track(o.MouseButton1Click:Connect(function()
+			selected = opt
+			paintSelected()
+			setOpen(false)
+			if callback then task.spawn(callback, opt) end
+		end))
+	end
+	paintSelected()
+	track(head.MouseButton1Click:Connect(function() setOpen(not open) end))
+	return { Get = function() return selected end }
+end
+
+-- tabs ------------------------------------------------------------------------
+local tabs, order, current = {}, {}, nil
+
+local function selectTab(name)
+	current = name
+	header.Text = string.upper(name)
+	for n, t in pairs(tabs) do
+		local on = n == name
+		t.page.Visible = on
+		TweenService:Create(t.btn, TweenInfo.new(0.15), {
+			BackgroundTransparency = on and 0 or 1,
+			TextColor3 = on and GOLD or SUBTEXT,
+		}):Play()
+		t.stroke.Transparency = on and 0.4 or 1
+	end
+end
+
+function UI.AddTab(name)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 30)
+	btn.BackgroundColor3, btn.BackgroundTransparency, btn.BorderSizePixel = FILL, 1, 0
+	btn.Text, btn.TextSize, btn.TextColor3, btn.Font = name, 13, SUBTEXT, FONT_B
+	btn.TextXAlignment = Enum.TextXAlignment.Left
+	btn.AutoButtonColor = false
+	btn.Parent = tabHolder
+	round(btn, 8)
+	local p = Instance.new("UIPadding")
+	p.PaddingLeft = UDim.new(0, 12)
+	p.Parent = btn
+	local st = stroke(btn, GOLD, 1, 1)
+	local page = newPage()
+	tabs[name] = { btn = btn, page = page, stroke = st }
+	order[#order + 1] = name
+	track(btn.MouseButton1Click:Connect(function() selectTab(name) end))
+	return page
+end
+
+-- search filters the tab list by name
+track(search:GetPropertyChangedSignal("Text"):Connect(function()
+	local q = string.lower(search.Text)
+	for n, t in pairs(tabs) do
+		t.btn.Visible = q == "" or string.find(string.lower(n), q, 1, true) ~= nil
+	end
+end))
+
+-- the four tabs from the reference layout (empty for now, except the welcome card)
+local dash = UI.AddTab("Dashboard")
+UI.AddTab("Main")
+local combat = UI.AddTab("Combat")
+UI.AddTab("Movement")
+UI.AddTab("Teleport")
+UI.AddTab("Limited emote")
+UI.AddTab("Misc")
+
+-- dashboard ---------------------------------------------------------------------
+UI.Section(dash, "Connection")
+local setFps    = UI.Stat(dash, "FPS")
+local setPing   = UI.Stat(dash, "Ping")
+local setStatus = UI.Stat(dash, "Ping status")
+local setRegion = UI.Stat(dash, "Region")
+
+UI.Section(dash, "The Strongest Battlegrounds")
+local setKills  = UI.Stat(dash, "Kills")
+local setStreak = UI.Stat(dash, "Killstreak")
+local setTitle  = UI.Stat(dash, "Title")
+local setClass  = UI.Stat(dash, "Class")
+
+-- fps: frames counted over each second
+do
+	local frames, last = 0, os.clock()
+	track(RunService.RenderStepped:Connect(function()
+		frames += 1
+		local now = os.clock()
+		if now - last >= 1 then
+			setFps(math.floor(frames / (now - last) + 0.5))
+			frames, last = 0, now
+		end
+	end))
+end
+
+-- ping + status (perfect < 80 ms, normal < 150 ms, late otherwise)
+local function pingMs()
+	local ok, v = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+	if ok and v then return v end
+	local ok2, v2 = pcall(function() return me:GetNetworkPing() * 2000 end)
+	return ok2 and v2 or nil
+end
+task.spawn(function()
+	while gui.Parent do
+		local ms = pingMs()
+		if ms then
+			setPing(math.floor(ms + 0.5) .. " ms")
+			if ms < 80 then setStatus("Perfect", GOLD)
+			elseif ms < 150 then setStatus("Normal", TEXT)
+			else setStatus("Late", RED) end
+		else
+			setPing("N/A") setStatus("N/A", SUBTEXT)
+		end
+		task.wait(1)
+	end
+end)
+
+-- region: Roblox gives the client no way to read the server's region, so this is the region of YOUR connection
+task.spawn(function()
+	local function get(url)
+		local ok, r = pcall(function() return game:HttpGet(url) end)
+		if ok and r then return r end
+		local req = (syn and syn.request) or request or http_request
+		if req then
+			local ok2, res = pcall(req, { Url = url, Method = "GET" })
+			if ok2 and res and res.Body then return res.Body end
+		end
+	end
+	local body = get("https://ipapi.co/json/")
+	local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+	if ok and data and (data.region or data.country_name) then
+		setRegion((data.region or "?") .. ", " .. (data.country_code or data.country_name))
+	else
+		setRegion("Unavailable")
+	end
+end)
+
+-- TSB only: kills / title / class. If this is another game everything shows "None".
+local isTSB = game.PlaceId == 10449761463
+if not isTSB then
+	pcall(function() isTSB = string.find(string.lower(MarketplaceService:GetProductInfo(game.PlaceId).Name), "strongest battlegrounds", 1, true) ~= nil end)
+end
+
+-- best-effort lookups: I could not confirm TSB's exact object names, so this checks leaderstats,
+-- player attributes and text above the character for kills / title / class
+local function findKills()
+	local ls = me:FindFirstChild("leaderstats")
+	if ls then
+		for _, c in ipairs(ls:GetChildren()) do
+			if string.find(string.lower(c.Name), "kill", 1, true) and c:IsA("ValueBase") then return c.Value end
+		end
+	end
+	for n, v in pairs(me:GetAttributes()) do
+		if string.find(string.lower(n), "kill", 1, true) then return v end
+	end
+end
+local function findStreak()
+	local function isStreak(n)
+		n = string.lower(n)
+		return string.find(n, "streak", 1, true) ~= nil
+	end
+	local ls = me:FindFirstChild("leaderstats")
+	if ls then
+		for _, c in ipairs(ls:GetChildren()) do
+			if isStreak(c.Name) and c:IsA("ValueBase") then return c.Value end
+		end
+	end
+	for n, v in pairs(me:GetAttributes()) do
+		if isStreak(n) then return v end
+	end
+	local ch = me.Character
+	if ch then
+		for n, v in pairs(ch:GetAttributes()) do
+			if isStreak(n) then return v end
+		end
+	end
+end
+local function findByName(word)
+	for n, v in pairs(me:GetAttributes()) do
+		if string.find(string.lower(n), word, 1, true) and tostring(v) ~= "" then return tostring(v) end
+	end
+	local ls = me:FindFirstChild("leaderstats")
+	if ls then
+		for _, c in ipairs(ls:GetChildren()) do
+			if string.find(string.lower(c.Name), word, 1, true) and c:IsA("ValueBase") and tostring(c.Value) ~= "" then return tostring(c.Value) end
+		end
+	end
+	local ch = me.Character
+	if ch then
+		for _, d in ipairs(ch:GetDescendants()) do
+			if d:IsA("TextLabel") and string.find(string.lower(d.Name), word, 1, true) and d.Text ~= "" then return d.Text end
+		end
+	end
+end
+task.spawn(function()
+	while gui.Parent do
+		if isTSB then
+			local k = findKills()
+			setKills(k ~= nil and k or "None")
+			local ks = findStreak()
+			setStreak(ks ~= nil and ks or "None")
+			setTitle(findByName("title") or "None")
+			setClass(findByName("class") or "None")
+		else
+			setKills("None") setStreak("None") setTitle("None") setClass("None")
+		end
+		task.wait(2)
+	end
+end)
+
+-- combat: auto block ----------------------------------------------------------------
+-- Auto parry: when a player within RANGE is playing a known attack / dash / barrage / ability animation inside its
+-- timing window, hold block (F) for a set time. (No auto-facing.) (Attack ID tables come from the auto block script you sent.)
+-- Legit and Pro both block with no delay.  Legit: normal hold time.  Pro: shorter hold.   Wrapped in do ... end to keep the file's local count down.
+local AutoBlock
+do
+	local Settings = { Toggle = false, Range = 25, Delay = 0, Scale = 1, Fov = 180, Facing = false }
+	AutoBlock = Settings
+
+	local anims = {
+		-- saitama
+		["rbxassetid://10469493270"] = { 0, 0.30 }, ["rbxassetid://10469630950"] = { 0, 0.30 },
+		["rbxassetid://10469639222"] = { 0, 0.30 }, ["rbxassetid://10469643643"] = { 0, 0.30 },
+		-- hunter
+		["rbxassetid://13532562418"] = { 0, 0.30 }, ["rbxassetid://13532600125"] = { 0, 0.30 },
+		["rbxassetid://13532604085"] = { 0, 0.30 }, ["rbxassetid://13294471966"] = { 0, 0.30 },
+		-- cyborg
+		["rbxassetid://13491635433"] = { 0, 0.30 }, ["rbxassetid://13296577783"] = { 0, 0.30 },
+		["rbxassetid://13295919399"] = { 0, 0.30 }, ["rbxassetid://13295936866"] = { 0, 0.30 },
+		-- ninja
+		["rbxassetid://13370310513"] = { 0, 0.30 }, ["rbxassetid://13390230973"] = { 0, 0.30 },
+		["rbxassetid://13378751717"] = { 0, 0.30 }, ["rbxassetid://13378708199"] = { 0, 0.30 },
+	}
+	local dodges = {
+		["rbxassetid://10479335397"] = { 0, 0.50 }, ["rbxassetid://13380255751"] = { 0, 0.50 },
+	}
+	local barrages = {
+		["rbxassetid://10466974800"] = { 0.20, 1.80 }, ["rbxassetid://12534735382"] = { 0.20, 1.80 },
+	}
+	local abilities = {
+		["rbxassetid://10468665991"] = { 0.15, 0.60 }, ["rbxassetid://13376869471"] = { 0.05, 1 },
+		["rbxassetid://13376962659"] = { 0, 2 },       ["rbxassetid://12296882427"] = { 0.05, 1 },
+		["rbxassetid://13309500827"] = { 0.05, 1 },    ["rbxassetid://13365849295"] = { 0, 1 },
+		["rbxassetid://13377153603"] = { 0, 1 },       ["rbxassetid://12509505723"] = { 0.09, 2 },
+	}
+	local durations = { anim = 0.3, dodge = 0.9, barrage = 0.9, ability = 0.6 }
+
+	local VIMs = game:GetService("VirtualInputManager")
+	local cd = false
+
+	local function pressF(down)
+		local ch = me.Character
+		local comm = ch and ch:FindFirstChild("Communicate")
+		if comm then
+			local ok = pcall(function()
+				comm:FireServer({ Goal = down and "KeyPress" or "KeyRelease", Key = Enum.KeyCode.F })
+			end)
+			if ok then return end
+		end
+		pcall(function() VIMs:SendKeyEvent(down, Enum.KeyCode.F, false, game) end)   -- fallback if the remote is missing
+	end
+
+	local function closest()
+		local list = {}
+		local myRoot = me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+		if not myRoot then return list end
+		for _, v in ipairs(Players:GetPlayers()) do
+			local r = v ~= me and v.Character and v.Character:FindFirstChild("HumanoidRootPart")
+			if r and (r.Position - myRoot.Position).Magnitude < Settings.Range then
+				table.insert(list, v)
+			end
+		end
+		return list
+	end
+
+	-- is MY character playing one of these animations (my own attack)? only my first playing track is checked, as in the original
+	local function attackchecker()
+		local h = me.Character and me.Character:FindFirstChildOfClass("Humanoid")
+		local an = h and h:FindFirstChildOfClass("Animator")
+		if not an then return false end
+		for _, t in ipairs(an:GetPlayingAnimationTracks()) do
+			local id = t.Animation and t.Animation.AnimationId
+			return (anims[id] or dodges[id] or abilities[id] or barrages[id]) and true or false
+		end
+		return false
+	end
+
+	local function isfacing(object)
+		if not Settings.Facing then return true end
+		local myHead, theirHead = me.Character and me.Character:FindFirstChild("Head"), object:FindFirstChild("Head")
+		if not myHead or not theirHead then return true end
+		local unit = (theirHead.CFrame.Position - myHead.CFrame.Position).Unit
+		local value = ((myHead.CFrame.LookVector - unit).Magnitude / 2) ^ 2
+		return value < Settings.Fov / 360
+	end
+
+	local function allowed(enemy)
+		return me.Character and not me.Character:FindFirstChild("M1ing") and not attackchecker() and isfacing(enemy)
+	end
+
+	local function def(action)
+		if cd then return end
+		cd = true
+		pcall(function()                                  -- pcall: cd must always be reset
+			if Settings.Delay > 0 then task.wait(Settings.Delay) end
+			pressF(true)
+			task.wait(durations[action] * Settings.Scale)
+			pressF(false)
+		end)
+		cd = false
+	end
+
+	local function parry()
+		for _, c in ipairs(closest()) do
+			local ch = c.Character
+			local an = ch and ch:FindFirstChildOfClass("Humanoid") and ch.Humanoid:FindFirstChild("Animator")
+			if an then
+				for _, v in ipairs(an:GetPlayingAnimationTracks()) do
+					local id = v.Animation and v.Animation.AnimationId
+					local anim, dodge, ability, barrage = anims[id], dodges[id], abilities[id], barrages[id]
+					local t = v.TimePosition
+					local kind
+					if anim and t >= anim[1] and t <= anim[2] then kind = "anim"
+					elseif dodge and t > dodge[1] and t < dodge[2] then kind = "dodge"
+					elseif barrage and t > barrage[1] and t < barrage[2] then kind = "barrage"
+					elseif ability and t > ability[1] and t < ability[2] then kind = "ability" end
+					if kind and allowed(ch) then
+						task.spawn(def, kind)
+					end
+				end
+			end
+		end
+	end
+
+	-- loops forever; each frame is wrapped in pcall so an error can skip a frame but never stop the loop
+	task.spawn(function()
+		while gui.Parent do
+			if Settings.Toggle then pcall(parry) end
+			RunService.RenderStepped:Wait()
+		end
+	end)
+end
+
+UI.Section(combat, "Auto block")
+UI.Dropdown(combat, "Block type", { "Legit block", "Pro block" }, "Legit block", function(v)
+	if v == "Pro block" then AutoBlock.Delay, AutoBlock.Scale = 0, 0.6 else AutoBlock.Delay, AutoBlock.Scale = 0, 1 end
+end)
+UI.Toggle(combat, "Auto block", false, function(on) AutoBlock.Toggle = on end)
+
+-- combat: dash assist ------------------------------------------------------------------
+-- When ON: you side dash (D or A + Q, or the dash button with the stick sideways) with an opponent within 20 studs, and the
+-- dash is replaced by a smooth arc AROUND them that ends right behind them, facing them.
+-- Detected from your own dash animation, so it works on PC and mobile. NOTHING about TSB's dash internals is documented,
+-- so the dash length is a guess (the Speed slider) and the game's own dash is simply overridden by pinning your position each frame.
+local DashAssist
+do
+	-- all of these are changed live by the sliders / dropdown under the toggle
+	local DA = {
+		Toggle = false,
+		Speed  = 5,            -- 1..10: higher = faster arc.  Arc time = 1.75 / Speed seconds (5 -> 0.35s)
+		Behind = 3,            -- studs: how far behind the opponent you end up
+		Range  = 20,           -- studs: an opponent this close activates the assist
+		Hold   = 0,            -- milliseconds: stay pinned behind them (facing them) after arriving
+		Target = "Nearest",    -- "Nearest", "Players only" or "Dummy only"
+		Path   = "Normal",     -- "Normal" (C shape), "Cocky" (10 studs left, then to the End position), "Pro (near)" (360 and back to the old spot), "Pro (far)" (6 stud 360, then the End position), "Z shape", "Circular arc", "Straight line"
+		End    = "Behind",     -- where you finish relative to the opponent: "Behind", "In front", "Left" or "Right"
+		Direction = "Follow my dash",   -- "Follow my dash", "Shortest way", "Always left" or "Always right"
+	}
+	DashAssist = DA
+	local DASH_IDS = {        -- dash animations: front/side dashes, plus the left / right side dash IDs
+		["10479335397"] = "any", ["13380255751"] = "any", ["10480796021"] = "left", ["10480793962"] = "right",
+	}
+	local busy, lastEnd = false, 0
+
+	local function nearestOpponent()
+		local myRoot = me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+		if not myRoot then return end
+		local best, bestD
+		local function consider(ch)
+			local r = ch and ch:FindFirstChild("HumanoidRootPart")
+			local h = ch and ch:FindFirstChildOfClass("Humanoid")
+			if not r or (h and h.Health <= 0) then return end
+			local d = (r.Position - myRoot.Position).Magnitude
+			if d <= DA.Range and (not bestD or d < bestD) then best, bestD = ch, d end
+		end
+		if DA.Target ~= "Dummy only" then
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= me then consider(plr.Character) end
+			end
+		end
+		if DA.Target ~= "Players only" then
+			local live = workspace:FindFirstChild("Live")
+			consider(live and live:FindFirstChild("Weakest Dummy"))
+		end
+		return best
+	end
+
+	-- which way is the stick / key pointing, relative to my body: "left", "right", or nil (forward / back / none)
+	local function sideFromInput()
+		local h = me.Character and me.Character:FindFirstChildOfClass("Humanoid")
+		local r = me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+		if not h or not r then return end
+		local md = h.MoveDirection
+		if md.Magnitude < 0.1 then return end
+		local right = md:Dot(r.CFrame.RightVector)
+		local fwd = md:Dot(r.CFrame.LookVector)
+		if math.abs(right) > 0.6 and math.abs(fwd) < 0.8 then return right > 0 and "right" or "left" end
+	end
+
+	local function run(opp, side, dur)
+		if busy then return end
+		busy = true
+		pcall(function()
+			local r = me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+			local o = opp and opp:FindFirstChild("HumanoidRootPart")
+			if not r or not o then return end
+			local off = Vector3.new(r.Position.X - o.Position.X, 0, r.Position.Z - o.Position.Z)
+			if off.Magnitude < 0.5 then return end                    -- on top of them: no arc (and lookAt would give NaN)
+			local look = Vector3.new(o.CFrame.LookVector.X, 0, o.CFrame.LookVector.Z)
+			if look.Magnitude < 0.1 then return end
+			local a0 = math.atan2(off.Z, off.X)
+			local flatR = Vector3.new(o.CFrame.RightVector.X, 0, o.CFrame.RightVector.Z)
+			local endVec = -look                                     -- "Behind"
+			if DA.End == "In front" then endVec = look elseif DA.End == "Left" then endVec = -flatR elseif DA.End == "Right" then endVec = flatR end
+			local a1 = math.atan2(endVec.Z, endVec.X)                -- the chosen spot around them
+			local delta = (a1 - a0 + math.pi) % (2 * math.pi) - math.pi
+			-- go around on the SIDE I dashed to, even if that is the longer way round
+			local dir = DA.Direction
+			if dir == "Always left" then side = "left" elseif dir == "Always right" then side = "right" end
+			local flatRight = Vector3.new(r.CFrame.RightVector.X, 0, r.CFrame.RightVector.Z)
+			local want = (side == "left") and -flatRight or flatRight
+			local tangent = Vector3.new(-math.sin(a0), 0, math.cos(a0))
+			local sgn = tangent:Dot(want) >= 0 and 1 or -1
+			if dir ~= "Shortest way" and delta * sgn < 0 then delta = delta + sgn * 2 * math.pi end
+
+			local path = DA.Path
+			local BEHIND = math.max(DA.Behind, 0.1)
+			local y0 = r.Position.Y
+			local startPos = Vector3.new(r.Position.X, y0, r.Position.Z)
+			local r0 = math.clamp(off.Magnitude, BEHIND, math.max(12, BEHIND))
+			local leftVec = -flatRight.Unit                          -- my own left, for the Cocky path
+			local offM = off.Magnitude
+			if path == "Pro (near)" then
+				delta = sgn * 2 * math.pi                            -- one full 360 around them: ends exactly where it started
+				r0 = math.max(offM, 1.5)
+			elseif path == "Pro (far)" then
+				dur = dur * 1.6                                      -- a longer route, so it takes longer
+			elseif path == "Z shape" then
+				dur = dur * 1.3
+			end
+
+			-- where I should be at progress u (0..1), given the opponent's current position c
+			local function posAt(u, c)
+				if path == "Cocky" then
+					-- first half: dash 10 studs out to my own left.  second half: from there to the End position
+					-- (behind / in front / left / right of the opponent), facing them.
+					local out = startPos + leftVec * 10
+					if u < 0.5 then
+						return startPos:Lerp(out, u / 0.5)
+					end
+					local spot = Vector3.new(c.X + math.cos(a1) * BEHIND, y0, c.Z + math.sin(a1) * BEHIND)
+					return out:Lerp(spot, (u - 0.5) / 0.5)
+				elseif path == "Pro (near)" then
+					-- 360 degrees around them at my own distance, finishing exactly where I started
+					local a = a0 + delta * u
+					return Vector3.new(c.X + math.cos(a) * r0, y0, c.Z + math.sin(a) * r0)
+				elseif path == "Pro (far)" then
+					-- 1) swing out to a big 6 stud circle   2) one full 360 around them on that circle
+					-- 3) come in to the End position (behind / in front / left / right of the opponent)
+					local R = 6
+					local a, rad
+					if u < 0.15 then
+						a, rad = a0, offM + (R - offM) * (u / 0.15)
+					elseif u < 0.75 then
+						a, rad = a0 + sgn * 2 * math.pi * ((u - 0.15) / 0.6), R
+					else
+						local k = (u - 0.75) / 0.25
+						a, rad = a0 + delta * k, R + (BEHIND - R) * k
+					end
+					return Vector3.new(c.X + math.cos(a) * rad, y0, c.Z + math.sin(a) * rad)
+				elseif path == "Z shape" then
+					-- me on one end of a Z, the opponent's End position on the other:
+					--   start -> out sideways -> diagonal back across -> sideways again -> end spot
+					local E = Vector3.new(c.X + math.cos(a1) * BEHIND, y0, c.Z + math.sin(a1) * BEHIND)
+					local f = E - startPos
+					if f.Magnitude < 1 then return startPos:Lerp(E, u) end
+					f = f.Unit
+					local lat = f:Cross(Vector3.yAxis)                    -- to the right of the line start -> end
+					if side == "left" then lat = -lat end                 -- start the Z on the side I dashed to
+					local W = 6                                           -- studs: width of the Z's top and bottom bars
+					local P1, P2 = startPos + lat * W, E - lat * W
+					local L1, L2, L3 = W, (P2 - P1).Magnitude, W
+					local d = u * (L1 + L2 + L3)
+					if d <= L1 then return startPos:Lerp(P1, d / L1) end
+					if d <= L1 + L2 then return P1:Lerp(P2, (d - L1) / L2) end
+					return P2:Lerp(E, (d - L1 - L2) / L3)
+				elseif path == "Straight line" then
+					local spot = Vector3.new(c.X + math.cos(a1) * BEHIND, y0, c.Z + math.sin(a1) * BEHIND)
+					return startPos:Lerp(spot, u)
+				else
+					local a = a0 + delta * u
+					local rad = r0 + (BEHIND - r0) * u
+					if path == "Normal" then rad = rad + 3 * math.sin(math.pi * u) end   -- bulge outward: the C shape
+					return Vector3.new(c.X + math.cos(a) * rad, y0, c.Z + math.sin(a) * rad)
+				end
+			end
+
+			local function place(rr, pos, c)
+				local aim = Vector3.new(c.X, y0, c.Z)
+				if (aim - pos).Magnitude > 0.05 then rr.CFrame = CFrame.lookAt(pos, aim) else rr.CFrame = CFrame.new(pos) end
+				rr.AssemblyLinearVelocity = Vector3.zero
+				rr.AssemblyAngularVelocity = Vector3.zero
+			end
+
+			local t0 = tick()
+			while tick() - t0 < dur do
+				local rr = me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+				if not rr or not o.Parent then break end
+				place(rr, posAt(math.clamp((tick() - t0) / dur, 0, 1), o.Position), o.Position)
+				RunService.Heartbeat:Wait()
+			end
+			-- optional hold: stay at the end spot, facing them, for DA.Hold milliseconds
+			local th = tick()
+			while DA.Hold > 0 and tick() - th < DA.Hold / 1000 do
+				local rr = me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+				if not rr or not o.Parent then break end
+				place(rr, posAt(1, o.Position), o.Position)
+				RunService.Heartbeat:Wait()
+			end
+		end)
+		busy, lastEnd = false, tick()
+	end
+
+	local function hookMe(ch)
+		local hum = ch:WaitForChild("Humanoid", 5)
+		local an = hum and (hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator", 5))
+		if not an then return end
+		track(an.AnimationPlayed:Connect(function(tr)
+			if not DA.Toggle or busy then return end
+			local anim = tr.Animation
+			local kind = DASH_IDS[anim and tostring(anim.AnimationId):match("%d+") or ""]
+			if not kind then return end
+			local side = (kind == "left" or kind == "right") and kind or sideFromInput()
+			if not side then return end                               -- a front / back dash: leave it alone
+			local opp = nearestOpponent()
+			if not opp then return end
+			local dur = 1.75 / math.max(DA.Speed, 0.05)
+			task.spawn(run, opp, side, dur)
+		end))
+	end
+	if me.Character then task.spawn(hookMe, me.Character) end
+	track(me.CharacterAdded:Connect(hookMe))
+end
+
+UI.Section(combat, "Dash assist")
+UI.Toggle(combat, "Dash assist", false, function(on) DashAssist.Toggle = on end)
+UI.Slider(combat, "Dash assist speed", 1, 10, 5, function(v) DashAssist.Speed = v end)
+UI.Slider(combat, "Distance behind (studs)", 1, 10, 3, function(v) DashAssist.Behind = v end)
+UI.Slider(combat, "Activation range (studs)", 5, 40, 20, function(v) DashAssist.Range = v end)
+UI.Slider(combat, "Hold behind (ms)", 0, 500, 0, function(v) DashAssist.Hold = v end)
+UI.Dropdown(combat, "Target", { "Nearest", "Players only", "Dummy only" }, "Nearest", function(v) DashAssist.Target = v end)
+UI.Dropdown(combat, "Path", { "Normal", "Cocky", "Pro (near)", "Pro (far)", "Z shape", "Circular arc", "Straight line" }, "Normal", function(v) DashAssist.Path = v end)
+UI.Dropdown(combat, "End position", { "Behind", "In front", "Left", "Right" }, "Behind", function(v) DashAssist.End = v end)
+UI.Dropdown(combat, "Arc direction", { "Follow my dash", "Shortest way", "Always left", "Always right" }, "Follow my dash", function(v) DashAssist.Direction = v end)
+
+-- combat: auto aim -----------------------------------------------------------------------
+-- Turns MY CHARACTER (not the camera) to face the nearest player / dummy, every frame, while it is on.
+--   The "Auto Aim" toggle arms it. Nothing turns until the PC key or the mobile button below is pressed.
+--   First press (PC key or floating button) LOCKS the nearest player. It keeps aiming at that same player.
+--   Press again to SWITCH to the next nearest player. The panel toggle turns auto aim off.
+--   PC:     press the button, then press any letter: that key is the press.
+--   Mobile: press the button: a separate draggable AIM button appears on screen. Tap it for the press.
+--           Press the same button in the panel again to make the floating button disappear.
+-- UNTESTED in Roblox.
+do
+	local AIM_RANGE = 150                  -- studs: the nearest target must be within this distance
+	local AA = { Armed = false, On = false, Key = nil, Listening = false, Target = nil }   -- Armed = the panel toggle; On = actually aiming right now
+	local prevAutoRotate
+	local floatBtn                         -- the floating mobile button (nil while hidden)
+
+	-- red ESP-style box around the player I am aiming at
+	local box = Instance.new("SelectionBox")
+	box.Color3, box.SurfaceColor3 = Color3.fromRGB(255, 40, 40), Color3.fromRGB(255, 40, 40)
+	box.LineThickness, box.SurfaceTransparency = 0.04, 0.85
+	box.Adornee = nil
+	box.Parent = gui
+
+	local function nearestTarget(exclude)      -- nearest player / dummy, optionally not counting `exclude`
+		local myRoot = me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+		if not myRoot then return end
+		local best, bestD
+		local function consider(ch)
+			local r = ch and ch:FindFirstChild("HumanoidRootPart")
+			local h = ch and ch:FindFirstChildOfClass("Humanoid")
+			if not r or r == exclude or (h and h.Health <= 0) then return end
+			local d = (r.Position - myRoot.Position).Magnitude
+			if d <= AIM_RANGE and (not bestD or d < bestD) then best, bestD = r, d end
+		end
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= me then consider(plr.Character) end
+		end
+		local live = workspace:FindFirstChild("Live")
+		consider(live and live:FindFirstChild("Weakest Dummy"))
+		return best
+	end
+
+	local function paintFloat()
+		if not floatBtn then return end
+		floatBtn.Text = AA.On and "AIM\nON" or "AIM\nOFF"
+		floatBtn.BackgroundColor3 = AA.On and GOLD or FILL
+		floatBtn.TextColor3 = AA.On and BG or GOLD
+	end
+
+	local pcBtn, mobBtn                    -- the two panel buttons (set below)
+	local function setAim(on)
+		if on and not AA.Armed then return end     -- the panel toggle must be ON before the key / button can start aiming
+		AA.On = on
+		if not on then box.Adornee = nil AA.Target = nil end
+		local h = me.Character and me.Character:FindFirstChildOfClass("Humanoid")
+		if h then
+			if on then
+				prevAutoRotate = h.AutoRotate
+				h.AutoRotate = false       -- otherwise the game turns me back toward where I am walking
+			elseif prevAutoRotate ~= nil then
+				h.AutoRotate = prevAutoRotate
+			end
+		end
+		paintFloat()
+	end
+
+	-- the key / floating button press: lock the nearest player; press again to switch to the next nearest
+	local function pressAim()
+		if not AA.Armed then return end
+		if not AA.On then
+			setAim(true)
+			AA.Target = nearestTarget()
+		else
+			local nxt = nearestTarget(AA.Target)
+			if nxt then AA.Target = nxt end
+		end
+	end
+
+	-- every frame while on: turn my body toward the LOCKED target (flat, so no tilting)
+	task.spawn(function()
+		while gui.Parent do
+			if AA.On then
+				pcall(function()
+					local myRoot = me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+					local t = AA.Target
+					local th = t and t.Parent and t.Parent:FindFirstChildOfClass("Humanoid")
+					if not t or not t.Parent or (th and th.Health <= 0) then   -- locked target gone or dead: lock the nearest again
+						t = nearestTarget()
+						AA.Target = t
+					end
+					box.Adornee = t and t.Parent or nil            -- the red box stays on the locked target
+					if not myRoot or not t then return end
+					local h = me.Character:FindFirstChildOfClass("Humanoid")
+					if h and h.AutoRotate then h.AutoRotate = false end   -- also after a respawn
+					local flat = Vector3.new(t.Position.X - myRoot.Position.X, 0, t.Position.Z - myRoot.Position.Z)
+					if flat.Magnitude < 0.5 then return end                -- on top of them: lookAt would give a NaN CFrame
+					myRoot.CFrame = CFrame.lookAt(myRoot.Position, myRoot.Position + flat)
+				end)
+			end
+			RunService.RenderStepped:Wait()
+		end
+	end)
+
+	-- PC: bind any letter ---------------------------------------------------------------------
+	track(UserInputService.InputBegan:Connect(function(i, processed)
+		if i.UserInputType ~= Enum.UserInputType.Keyboard then return end
+		if AA.Listening then
+			AA.Listening = false
+			if i.KeyCode == Enum.KeyCode.Escape then
+				pcBtn.Text = AA.Key and ("Keybind: " .. AA.Key.Name) or "Keybind: none (press to set)"
+			else
+				AA.Key = i.KeyCode
+				pcBtn.Text = "Keybind: " .. AA.Key.Name
+			end
+			return
+		end
+		if AA.Key and i.KeyCode == AA.Key and not UserInputService:GetFocusedTextBox() then
+			pressAim()
+		end
+	end))
+
+	-- Mobile: separate draggable button ---------------------------------------------------------
+	local function makeFloat()
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(0, 64, 0, 64)
+		b.Position = UDim2.new(0.82, 0, 0.45, 0)
+		b.BackgroundColor3, b.BorderSizePixel = FILL, 0
+		b.Font, b.TextSize, b.TextColor3 = FONT_B, 13, GOLD
+		b.AutoButtonColor = false
+		b.ZIndex = 60
+		b.Parent = gui
+		round(b, 32)
+		stroke(b, GOLD, 2, 0)
+		floatBtn = b
+		paintFloat()
+		-- drag it around; a press that barely moves counts as a tap
+		local down, startIn, startPos, moved = false, nil, nil, 0
+		track(b.InputBegan:Connect(function(i)
+			if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+				down, startIn, startPos, moved = true, i.Position, b.Position, 0
+			end
+		end))
+		track(UserInputService.InputChanged:Connect(function(i)
+			if down and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+				local d = i.Position - startIn
+				moved = math.max(moved, d.Magnitude)
+				if moved > 8 then
+					b.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+				end
+			end
+		end))
+		track(UserInputService.InputEnded:Connect(function(i)
+			if down and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
+				down = false
+				if moved <= 8 then pressAim() end                 -- a tap: lock / switch target
+			end
+		end))
+	end
+
+	UI.Section(combat, "Auto Aim")
+	-- the toggle only ARMS auto aim: nothing turns until the PC key or the mobile button is pressed
+	UI.Toggle(combat, "Auto Aim", false, function(on)
+		AA.Armed = on
+		if not on then setAim(false) end
+	end)
+	pcBtn = UI.Button(combat, "Keybind: none (press to set)", function()
+		AA.Listening = true
+		pcBtn.Text = "Press a key... (Esc to cancel)"
+	end)
+	mobBtn = UI.Button(combat, "Mobile button: OFF", function()
+		if floatBtn then
+			if AA.On then setAim(false) end
+			floatBtn:Destroy()
+			floatBtn = nil
+			mobBtn.Text = "Mobile button: OFF"
+		else
+			makeFloat()
+			mobBtn.Text = "Mobile button: ON (press to hide)"
+		end
+	end)
+end
+
+-- ULT DESYNC ---------------------------------------------------------------------
+-- Engine taken from the attached script (UI removed). "Ult move desync" = auto triggers on enemy ult
+-- animations; "Desync keybind" = manual desync that the PC key toggles.
+local DS = {}
+do
+local localPlayer = Players.LocalPlayer
+local dead = false
+local C = {}
+local DESYNC_CFRAME = CFrame.new(9e9, 9e9, 9e9)
+local DESYNC_ANIM_ID = "rbxassetid://71181015443030"
+
+local desyncRig = Instance.new("Model")
+desyncRig.Name = "DesyncCamRig"
+desyncRig.Parent = workspace
+
+local fakeHumanoid = Instance.new("Humanoid")
+fakeHumanoid.Parent = desyncRig
+
+local fakeRoot = Instance.new("Part")
+fakeRoot.Name = "HumanoidRootPart"
+fakeRoot.Size = Vector3.new(2, 2, 1)
+fakeRoot.Anchored = true
+fakeRoot.CanCollide = false
+fakeRoot.Transparency = 1
+fakeRoot.Parent = desyncRig
+
+getgenv().InvisHumanoid = fakeHumanoid
+getgenv().InvisPart30 = fakeRoot
+
+local manualDesync = false
+local autoAnimEnabled = false
+local isProcessing = false
+local savedAnimTrack = nil
+local savedAnimHumanoid = nil
+
+local function stopSavedAnim()
+	if savedAnimTrack then
+		pcall(function()
+			if savedAnimTrack.IsPlaying then
+				savedAnimTrack:Stop()
+			end
+			savedAnimTrack:Destroy()
+		end)
+		savedAnimTrack = nil
+	end
+	savedAnimHumanoid = nil
+end
+
+local function restoreCameraAndRig(character)
+	local cam = workspace.CurrentCamera
+	if character then
+		pcall(function()
+			character:SetAttribute("NoHeadLerp", false)
+		end)
+		local hum = character:FindFirstChildOfClass("Humanoid")
+		if hum and cam then
+			pcall(function()
+				cam.CameraSubject = hum
+			end)
+		end
+	end
+end
+
+local function isDesyncActive()
+	return manualDesync or (getgenv().desync ~= nil)
+end
+
+C[#C+1] = RunService.Heartbeat:Connect(function()
+	if dead then return end
+	if not isDesyncActive() or isProcessing then
+		return
+	end
+
+	isProcessing = true
+
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+
+	if not character or not humanoid or not hrp or humanoid.Health <= 0 then
+		isProcessing = false
+		return
+	end
+
+	local realCFrame = hrp.CFrame
+	local realVelocity = hrp.Velocity
+	local cam = workspace.CurrentCamera
+	local customCFrame = getgenv().desync and getgenv().desync.CFrame or DESYNC_CFRAME
+	local canSpoof = not character:FindFirstChild("AbsoluteImmortal")
+
+	if canSpoof then
+		if cam then
+			character:SetAttribute("NoHeadLerp", true)
+			cam.CameraSubject = fakeHumanoid
+		end
+
+		fakeRoot.CFrame = realCFrame
+		hrp.CFrame = customCFrame
+	end
+
+	local activeTrack = nil
+	if savedAnimHumanoid ~= humanoid then
+		stopSavedAnim()
+		savedAnimHumanoid = humanoid
+	end
+
+	local animator = humanoid:FindFirstChildOfClass("Animator")
+	if animator then
+		if not savedAnimTrack or savedAnimTrack.Parent == nil then
+			local anim = Instance.new("Animation")
+			anim.AnimationId = DESYNC_ANIM_ID
+			savedAnimTrack = animator:LoadAnimation(anim)
+			savedAnimTrack.Priority = Enum.AnimationPriority.Action4
+			savedAnimTrack:AdjustSpeed(0)
+			savedAnimTrack:AdjustWeight(2e9)
+		end
+
+		savedAnimTrack:Play()
+		savedAnimTrack:AdjustSpeed(0)
+		savedAnimTrack:AdjustWeight(2e9)
+		savedAnimTrack.TimePosition = 13.45
+		activeTrack = savedAnimTrack
+	end
+
+	RunService.RenderStepped:Wait()
+
+	fakeHumanoid.CameraOffset = humanoid.CameraOffset
+
+	if activeTrack and activeTrack.IsPlaying then
+		pcall(function()
+			activeTrack:Stop()
+		end)
+	end
+
+	if canSpoof then
+		if cam and UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+			local look = cam.CFrame.LookVector
+			local flatLook = Vector3.new(look.X, 0, look.Z)
+			if flatLook.Magnitude > 0.001 then
+				hrp.CFrame = CFrame.new(realCFrame.Position, realCFrame.Position + flatLook)
+			else
+				hrp.CFrame = realCFrame
+			end
+		else
+			hrp.CFrame = realCFrame
+		end
+	end
+
+	hrp.Velocity = realVelocity
+	isProcessing = false
+end)
+
+-- 20s safety watchdog for auto-triggered getgenv().desync
+task.spawn(function()
+	while not dead do
+		if getgenv().desync then
+			local start = tick()
+			repeat
+				task.wait()
+			until tick() - start >= 20 or not getgenv().desync
+			getgenv().desync = nil
+		end
+		RunService.RenderStepped:Wait()
+	end
+end)
+
+C[#C+1] = localPlayer.CharacterAdded:Connect(function()
+	getgenv().desync = nil
+	stopSavedAnim()
+end)
+
+-- =========================================================================
+-- 2. ENEMY ANIMATION TRIGGERS (All listed IDs & conditions from do.txt)
+-- =========================================================================
+local function hasAnimPlaying(hum, idPattern)
+	if not hum then
+		return false
+	end
+	for _, track in pairs(hum:GetPlayingAnimationTracks()) do
+		if track.Animation.AnimationId:match(idPattern) then
+			return true
+		end
+	end
+	return false
+end
+
+local function getAnimTrack(hum, idPattern)
+	if not hum then
+		return nil
+	end
+	local match = tostring(idPattern):match("%d+")
+	for _, track in pairs(hum:GetPlayingAnimationTracks()) do
+		if track.Animation.AnimationId:match(match) then
+			return track
+		end
+	end
+	return nil
+end
+
+local function isEnemyCountering(hum)
+	if not hum then
+		return false
+	end
+	local model = hum:FindFirstAncestorWhichIsA("Model")
+	if model and model:FindFirstChild("Counter") then
+		return true
+	end
+	-- Auxiliary IDs: 13726226905 & 13726235415
+	return hasAnimPlaying(hum, "13726226905") or hasAnimPlaying(hum, "13726235415")
+end
+
+local function hasAltStateAnim(hum)
+	if not hum then
+		return false
+	end
+	-- Auxiliary IDs: 18435535291 & 18435383478
+	return hasAnimPlaying(hum, "18435535291") or hasAnimPlaying(hum, "18435383478")
+end
+
+local function getMyPos(myHrp)
+	if getgenv().InvisActive and getgenv().InvisPart30 then
+		return getgenv().InvisPart30.Position
+	end
+	return myHrp.Position
+end
+
+local function runDesyncUntil(cf, stopFn)
+	pcall(function()
+		repeat
+			if not autoAnimEnabled then
+				break
+			end
+			getgenv().desync = { CFrame = cf }
+			task.wait()
+		until stopFn()
+	end)
+	getgenv().desync = nil
+	if sethiddenproperty then
+		local hrp = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			pcall(function()
+				sethiddenproperty(hrp, "PhysicsRepRootPart", nil)
+			end)
+		end
+	end
+end
+
+local function createZoneDetector(size, myHrp)
+	local zone = Instance.new("Part")
+	zone.Anchored = true
+	zone.Size = size
+	zone.CanCollide = false
+	zone.Transparency = 1
+	zone.Parent = workspace
+
+	local touching = false
+	local c1 = zone.Touched:Connect(function(hit)
+		if hit == myHrp or hit == getgenv().InvisPart30 then
+			touching = true
+		end
+	end)
+	local c2 = zone.TouchEnded:Connect(function(hit)
+		if hit == myHrp or hit == getgenv().InvisPart30 then
+			touching = false
+		end
+	end)
+
+	return zone,
+		function()
+			return touching
+		end,
+		function()
+			pcall(function()
+				zone:Destroy()
+			end)
+			c1:Disconnect()
+			c2:Disconnect()
+		end
+end
+
+local enemyConns = {}
+local enemyCharConns = {}
+
+local function hookEnemyCharacter(player, char)
+	if not char then
+		return
+	end
+	if enemyConns[player] then
+		pcall(function()
+			enemyConns[player]:Disconnect()
+		end)
+		enemyConns[player] = nil
+	end
+
+	while char.Parent and not (char:FindFirstChild("HumanoidRootPart") and char:FindFirstChildOfClass("Humanoid")) do
+		task.wait()
+	end
+	if not char.Parent then
+		return
+	end
+
+	local enemyHrp = char:FindFirstChild("HumanoidRootPart")
+	local enemyHum = char:FindFirstChildOfClass("Humanoid")
+	if not (enemyHrp and enemyHum) then
+		return
+	end
+
+	enemyConns[player] = enemyHum.AnimationPlayed:Connect(function(animTrack)
+		if not autoAnimEnabled then
+			return
+		end
+		if animTrack.WeightTarget == 0 or animTrack.Speed == 0 then
+			return
+		end
+
+		local myChar = localPlayer.Character
+		local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+		local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+		if not (myChar and myHrp and myHum) then
+			return
+		end
+
+		local animId = animTrack.Animation.AnimationId
+
+		task.spawn(function()
+			-- 12983333733
+			if animId:match("12983333733") and char:GetAttribute("Ulted") ~= nil then
+				task.delay(1, function()
+					if char:FindFirstChild("AbsoluteImmortal", true) and char:FindFirstChild("Freeze") then
+						task.wait(4.25)
+						local t0 = tick()
+						runDesyncUntil(DESYNC_CFRAME, function()
+							return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 150 or tick() >= t0 + 2 or not animTrack.IsPlaying
+						end)
+					end
+				end)
+			end
+
+			-- 11365563255
+			if animId:match("11365563255") and char:GetAttribute("Ulted") ~= nil then
+				task.delay(1, function()
+					if char:FindFirstChild("AbsoluteImmortal", true) and char:FindFirstChild("Freeze") then
+						task.wait(3)
+						local t0 = tick()
+						runDesyncUntil(DESYNC_CFRAME, function()
+							return tick() >= t0 + 2.5
+						end)
+					end
+				end)
+			end
+
+			-- 13927612951
+			if animId:match("13927612951") and char:GetAttribute("Ulted") ~= nil then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 150 or tick() >= t0 + 2.5
+				end)
+			end
+
+			-- 12342141464
+			if animId:match("12342141464") then
+				task.wait(3.5)
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 125 or tick() >= t0 + 1.25
+				end)
+			end
+
+			-- 12463072679
+			if animId:match("12463072679") then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 25 or tick() >= t0 + 0.75
+				end)
+			end
+
+			-- 13603396939
+			if animId:match("13603396939") then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					local fwd = (enemyHrp.CFrame * CFrame.new(0, 0, -1)).Position
+					return (getMyPos(myHrp) - fwd).Magnitude > 7.5 or isEnemyCountering(enemyHum) or tick() >= t0 + 2.5
+				end)
+			end
+
+			-- 14057231976
+			if animId:match("14057231976") then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 10 or tick() >= t0 + 0.5
+				end)
+				task.wait(0.5)
+				local t1 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 10 or isEnemyCountering(enemyHum) or tick() >= t1 + 1.25
+				end)
+			end
+
+			-- 72451715583225
+			if animId:match("72451715583225") then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 15 or tick() >= t0 + 0.75
+				end)
+			end
+
+			-- 13813955149
+			if animId:match("13813955149") then
+				if (getMyPos(myHrp) - enemyHrp.Position).Magnitude <= 25 then
+					getgenv().desync = { CFrame = DESYNC_CFRAME }
+					task.wait(0.75)
+					getgenv().desync = nil
+				end
+				local thrown = workspace:FindFirstChild("Thrown")
+				if thrown then
+					local tcConn
+					tcConn = thrown.ChildAdded:Connect(function(child)
+						if child:IsA("MeshPart") and child.Name:lower() == "trash can" then
+							tcConn:Disconnect()
+							local t0 = tick()
+							runDesyncUntil(DESYNC_CFRAME, function()
+								return (getMyPos(myHrp) - child.Position).Magnitude > 25 or tick() >= t0 + 2
+							end)
+						end
+					end)
+				end
+			end
+
+			-- 15128849047 (stops early if target plays 15123665491)
+			if animId:match("15128849047") then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 100 or getAnimTrack(enemyHum, "15123665491") ~= nil or tick() >= t0 + 3
+				end)
+			end
+
+			-- 15391323441
+			if animId:match("15391323441") then
+				task.wait(5.5)
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 125 or tick() >= t0 + 1
+				end)
+			end
+
+			-- 16082123712
+			if animId:match("16082123712") then
+				task.wait(2.5)
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 50 or tick() >= t0 + 1.5
+				end)
+			end
+
+			-- 14719290328
+			if animId:match("14719290328") then
+				if (getMyPos(myHrp) - enemyHrp.Position).Magnitude <= 50 then
+					getgenv().desync = { CFrame = DESYNC_CFRAME }
+				end
+				task.wait(0.5)
+				if animTrack.IsPlaying then
+					local t0 = tick()
+					runDesyncUntil(DESYNC_CFRAME, function()
+						return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 50 or hasAltStateAnim(myHum) or tick() >= t0 + 3.5 or not animTrack.IsPlaying
+					end)
+				end
+			end
+
+			-- 15520132233
+			if animId:match("15520132233") then
+				local startTime = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 50 or hasAltStateAnim(myHum) or tick() >= startTime + 3.3 or not animTrack.IsPlaying
+				end)
+				repeat
+					task.wait()
+				until tick() >= startTime + 5.5
+				local t1 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 100 or hasAltStateAnim(myHum) or tick() >= t1 + 1 or not animTrack.IsPlaying
+				end)
+			end
+
+			-- 16057411888
+			if animId:match("16057411888") then
+				task.wait(4.25)
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 50 or tick() >= t0 + 2
+				end)
+			end
+
+			-- 18435535291
+			if animId:match("18435535291") then
+				task.wait(4.25)
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 100 or tick() >= t0 + 1.25
+				end)
+			end
+
+			-- 129651400898906
+			if animId:match("129651400898906") then
+				task.wait(0.5)
+				local savedCf = enemyHrp.CFrame
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 75 or tick() >= t0 + 1.25 or not animTrack.IsPlaying
+				end)
+				task.wait(1)
+				local t1 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - savedCf.Position).Magnitude > 75 or tick() >= t1 + 1.75
+				end)
+			end
+
+			-- 18896229321
+			if animId:match("18896229321") then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 15 or isEnemyCountering(enemyHum) or tick() >= t0 + 3.5 or not animTrack.IsPlaying
+				end)
+				task.wait(1)
+				if animTrack.IsPlaying and (getMyPos(myHrp) - enemyHrp.Position).Magnitude <= 25 then
+					local t1 = tick()
+					runDesyncUntil(DESYNC_CFRAME, function()
+						return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 25 or tick() >= t1 + 2 or not animTrack.IsPlaying
+					end)
+				end
+			end
+
+			-- 18897119503
+			if animId:match("18897119503") then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 50 or tick() >= t0 + 1.5
+				end)
+			end
+
+			-- 106755459092436 / 75502010126640
+			if animId:match("106755459092436") or animId:match("75502010126640") then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 50 or tick() >= t0 + 2
+				end)
+			end
+
+			-- 16515850153
+			if animId:match("16515850153") then
+				if (getMyPos(myHrp) - enemyHrp.Position).Magnitude <= 15 then
+					getgenv().desync = { CFrame = DESYNC_CFRAME }
+				end
+				local thrown = workspace:FindFirstChild("Thrown")
+				local dotted = thrown and thrown:WaitForChild("Dotted", 1)
+				local dots = dotted and dotted:WaitForChild("Dots", 1)
+				if dots then
+					if (getMyPos(myHrp) - dots.Position).Magnitude > 20 then
+						getgenv().desync = nil
+					end
+					local t0 = tick()
+					runDesyncUntil(DESYNC_CFRAME, function()
+						return (getMyPos(myHrp) - dots.Position).Magnitude > 20 or hasAltStateAnim(myHum) or tick() >= t0 + 4.25
+					end)
+				else
+					getgenv().desync = nil
+				end
+			end
+
+			-- 16431491215
+			if animId:match("16431491215") then
+				local t0 = tick()
+				while autoAnimEnabled and tick() < t0 + 0.75 do
+					local targetPos = (enemyHrp.CFrame * CFrame.new(0, 0, -25)).Position
+					if (getMyPos(myHrp) - targetPos).Magnitude <= 25 or getAnimTrack(enemyHum, "15128849047") then
+						break
+					end
+					task.wait()
+				end
+				if not getAnimTrack(enemyHum, "15128849047") then
+					local t1 = tick()
+					runDesyncUntil(DESYNC_CFRAME, function()
+						local targetPos = (enemyHrp.CFrame * CFrame.new(0, 0, -20)).Position
+						return (getMyPos(myHrp) - targetPos).Magnitude > 25 or getAnimTrack(enemyHum, "15128849047") ~= nil or tick() >= t1 + 0.75
+					end)
+				end
+			end
+
+			-- 16597912086
+			if animId:match("16597912086") then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 15 or isEnemyCountering(enemyHum) or tick() >= t0 + 0.75
+				end)
+			end
+
+			-- 17275150809
+			if animId:match("17275150809") then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 50 or tick() >= t0 + 1
+				end)
+			end
+
+			-- 17278415853 (Esper)
+			if animId:match("17278415853") and char:GetAttribute("Character") == "Esper" then
+				task.wait(11)
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 100 or tick() >= t0 + 6
+				end)
+			end
+
+			-- 16734584478
+			if animId:match("16734584478") then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 75 or tick() >= t0 + 5.75
+				end)
+			end
+
+			-- 13294790250
+			if animId:match("13294790250") then
+				task.wait(0.5)
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					local fwd = (enemyHrp.CFrame * CFrame.new(0, 0, -2.5)).Position
+					return (getMyPos(myHrp) - fwd).Magnitude > 10 or isEnemyCountering(enemyHum) or tick() >= t0 + 0.75
+				end)
+			end
+
+			-- 13632347366
+			if animId:match("13632347366") then
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 75 or hasAltStateAnim(myHum) or tick() >= t0 + 1.75 or not animTrack.IsPlaying
+				end)
+			end
+
+			-- 13723174078
+			if animId:match("13723174078") then
+				task.wait(0.5)
+				local t0 = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 50 or tick() >= t0 + 2 or not animTrack.IsPlaying
+				end)
+			end
+
+			-- 14721837245
+			if animId:match("14721837245") then
+				local startTime = tick()
+				runDesyncUntil(DESYNC_CFRAME, function()
+					return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 25 or getAnimTrack(enemyHum, "15128849047") ~= nil or tick() >= startTime + 1.5 or not animTrack.IsPlaying
+				end)
+				if tick() >= startTime + 1.5 then
+					task.wait(1)
+					local t1 = tick()
+					runDesyncUntil(DESYNC_CFRAME, function()
+						return (getMyPos(myHrp) - enemyHrp.Position).Magnitude > 100 or tick() >= t1 + 1.5 or not animTrack.IsPlaying
+					end)
+				end
+			end
+
+			-- ZONE TRIGGERS
+			-- 12460977270
+			if animId:match("12460977270") then
+				local zone, isTouching, cleanup = createZoneDetector(Vector3.new(12.5, 5, 12.5), myHrp)
+				local t0 = tick()
+				while autoAnimEnabled and tick() < t0 + 1.85 and animTrack.IsPlaying do
+					zone.CFrame = enemyHrp.CFrame * CFrame.new(0, 0, -6.25)
+					getgenv().desync = (isTouching() and not isEnemyCountering(enemyHum)) and { CFrame = DESYNC_CFRAME } or nil
+					RunService.RenderStepped:Wait()
+				end
+				getgenv().desync = nil
+				cleanup()
+			end
+
+			-- 13630786846
+			if animId:match("13630786846") then
+				local zone, isTouching, cleanup = createZoneDetector(Vector3.new(25, 10, 75), myHrp)
+				local t0 = tick()
+				while autoAnimEnabled and tick() < t0 + 1.5 and animTrack.IsPlaying do
+					zone.CFrame = enemyHrp.CFrame * CFrame.new(0, 0, -37.5)
+					getgenv().desync = (isTouching() and not isEnemyCountering(enemyHum)) and { CFrame = DESYNC_CFRAME } or nil
+					RunService.RenderStepped:Wait()
+				end
+				getgenv().desync = nil
+				cleanup()
+			end
+
+			-- 15676072469
+			if animId:match("15676072469") then
+				local zone, isTouching, cleanup = createZoneDetector(Vector3.new(50, 10, 150), myHrp)
+				local t0 = tick()
+				while autoAnimEnabled and tick() < t0 + 2 and animTrack.IsPlaying do
+					zone.CFrame = enemyHrp.CFrame * CFrame.new(0, 0, -75)
+					getgenv().desync = (isTouching() and not hasAltStateAnim(myHum)) and { CFrame = DESYNC_CFRAME } or nil
+					RunService.RenderStepped:Wait()
+				end
+				getgenv().desync = nil
+				cleanup()
+			end
+
+			-- 17857788598
+			if animId:match("17857788598") then
+				task.wait(0.65)
+				if animTrack.IsPlaying then
+					local zone, isTouching, cleanup = createZoneDetector(Vector3.new(35, 2048, 35), myHrp)
+					local t0 = tick()
+					while autoAnimEnabled and tick() < t0 + 0.85 and animTrack.IsPlaying do
+						zone.CFrame = enemyHrp.CFrame
+						getgenv().desync = (isTouching() and not getAnimTrack(enemyHum, "15128849047")) and { CFrame = DESYNC_CFRAME } or nil
+						RunService.RenderStepped:Wait()
+					end
+					getgenv().desync = nil
+					cleanup()
+				end
+			end
+
+			-- 13376869471
+			if animId:match("13376869471") then
+				local zone, isTouching, cleanup = createZoneDetector(Vector3.new(10, 7.5, 60), myHrp)
+				local t0 = tick()
+				while autoAnimEnabled and tick() < t0 + 3 and animTrack.IsPlaying do
+					zone.CFrame = enemyHrp.CFrame * CFrame.new(0, 0, -zone.Size.Z / 2)
+					if isTouching() then
+						break
+					end
+					RunService.RenderStepped:Wait()
+				end
+				if isTouching() then
+					local t1 = tick()
+					runDesyncUntil(DESYNC_CFRAME, function()
+						return (not isTouching()) or tick() >= t1 + 1 or not animTrack.IsPlaying
+					end)
+				end
+				cleanup()
+			end
+
+			-- 13881335713
+			if animId:match("13881335713") then
+				task.wait(0.75)
+				if animTrack.IsPlaying then
+					local zone, isTouching, cleanup = createZoneDetector(Vector3.new(35, 5, 60), myHrp)
+					local t0 = tick()
+					while autoAnimEnabled and tick() < t0 + 3 and animTrack.IsPlaying do
+						zone.CFrame = enemyHrp.CFrame * CFrame.new(0, 0, -zone.Size.Z / 2)
+						if isTouching() then
+							break
+						end
+						RunService.RenderStepped:Wait()
+					end
+					if isTouching() then
+						local t1 = tick()
+						runDesyncUntil(DESYNC_CFRAME, function()
+							return (not isTouching()) or tick() >= t1 + 1 or not animTrack.IsPlaying
+						end)
+					end
+					cleanup()
+				end
+			end
+
+			-- 13083332742
+			if animId:match("13083332742") then
+				task.wait(1)
+				local zone, isTouching, cleanup = createZoneDetector(Vector3.new(12.5, 5, 1000), myHrp)
+				task.delay(0.25, function()
+					if zone and zone.Parent then
+						zone.CFrame = enemyHrp.CFrame * CFrame.new(0, 0, -zone.Size.Z / 2)
+					end
+				end)
+				local t0 = tick()
+				while autoAnimEnabled and tick() < t0 + 4 and animTrack.IsPlaying do
+					getgenv().desync = (isTouching() and not hasAltStateAnim(myHum)) and { CFrame = DESYNC_CFRAME } or nil
+					RunService.RenderStepped:Wait()
+				end
+				getgenv().desync = nil
+				cleanup()
+			end
+
+			-- 13146710762
+			if animId:match("13146710762") then
+				task.wait(3.25)
+				if animTrack.IsPlaying then
+					local offsets = {
+						CFrame.new(50, 0, -200) * CFrame.Angles(0, -0.26179938779914941, 0),
+						CFrame.new(-50, 0, -200) * CFrame.Angles(0, 0.26179938779914941, 0),
+						CFrame.new(0, 0, -200),
+					}
+					local parts, conns, anyTouch = {}, {}, false
+					for _, off in ipairs(offsets) do
+						local p = Instance.new("Part")
+						p.Anchored = true
+						p.Size = Vector3.new(100, 75, 400)
+						p.CanCollide = false
+						p.Transparency = 1
+						p.CFrame = enemyHrp.CFrame * off
+						p.Parent = workspace
+						table.insert(parts, p)
+						table.insert(conns, p.Touched:Connect(function(hit)
+							if hit == myHrp or hit == getgenv().InvisPart30 then
+								anyTouch = true
+							end
+						end))
+						table.insert(conns, p.TouchEnded:Connect(function(hit)
+							if hit == myHrp or hit == getgenv().InvisPart30 then
+								anyTouch = false
+							end
+						end))
+					end
+					local t0 = tick()
+					while autoAnimEnabled and tick() < t0 + 6 and animTrack.IsPlaying do
+						getgenv().desync = (anyTouch and not hasAltStateAnim(myHum)) and { CFrame = DESYNC_CFRAME } or nil
+						RunService.RenderStepped:Wait()
+					end
+					getgenv().desync = nil
+					for _, c in ipairs(conns) do
+						c:Disconnect()
+					end
+					for _, p in ipairs(parts) do
+						pcall(function()
+							p:Destroy()
+						end)
+					end
+				end
+			end
+
+			-- 11343318134
+			if animId:match("11343318134") then
+				task.wait(7.5)
+				if animTrack.IsPlaying then
+					local offsets = {
+						CFrame.new(60, 0, -250) * CFrame.Angles(0, -0.26179938779914941, 0),
+						CFrame.new(-60, 0, -250) * CFrame.Angles(0, 0.26179938779914941, 0),
+						CFrame.new(0, 0, -250),
+					}
+					local parts, conns, flags = {}, {}, { false, false, false }
+					for i, _ in ipairs(offsets) do
+						local p = Instance.new("Part")
+						p.Anchored = true
+						p.Size = Vector3.new(125, 5, 500)
+						p.CanCollide = false
+						p.Transparency = 1
+						p.Parent = workspace
+						table.insert(parts, p)
+						local idx = i
+						table.insert(conns, p.Touched:Connect(function(hit)
+							if hit == myHrp or hit == getgenv().InvisPart30 then
+								flags[idx] = true
+							end
+						end))
+						table.insert(conns, p.TouchEnded:Connect(function(hit)
+							if hit == myHrp or hit == getgenv().InvisPart30 then
+								flags[idx] = false
+							end
+						end))
+					end
+					local t0 = tick()
+					while autoAnimEnabled and tick() < t0 + 2.5 and animTrack.IsPlaying do
+						for i, p in ipairs(parts) do
+							p.CFrame = enemyHrp.CFrame * offsets[i]
+						end
+						getgenv().desync = (flags[1] or flags[2] or flags[3]) and { CFrame = DESYNC_CFRAME } or nil
+						RunService.RenderStepped:Wait()
+					end
+					getgenv().desync = nil
+					for _, c in ipairs(conns) do
+						c:Disconnect()
+					end
+					for _, p in ipairs(parts) do
+						pcall(function()
+							p:Destroy()
+						end)
+					end
+				end
+			end
+		end)
+	end)
+end
+
+local function hookEnemyPlayer(player)
+	if player == localPlayer then
+		return
+	end
+	if player.Character then
+		task.spawn(hookEnemyCharacter, player, player.Character)
+	end
+	enemyCharConns[player] = player.CharacterAdded:Connect(function(char)
+		task.spawn(hookEnemyCharacter, player, char)
+	end)
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do
+	hookEnemyPlayer(plr)
+end
+
+C[#C+1] = Players.PlayerAdded:Connect(hookEnemyPlayer)
+
+C[#C+1] = Players.PlayerRemoving:Connect(function(plr)
+	if enemyConns[plr] then
+		pcall(function()
+			enemyConns[plr]:Disconnect()
+		end)
+		enemyConns[plr] = nil
+	end
+	if enemyCharConns[plr] then
+		pcall(function()
+			enemyCharConns[plr]:Disconnect()
+		end)
+		enemyCharConns[plr] = nil
+	end
+end)
+
+DS.setAuto = function(on)
+	autoAnimEnabled = on
+	if not on then
+		getgenv().desync = nil
+		if not manualDesync then
+			stopSavedAnim()
+			restoreCameraAndRig(localPlayer.Character)
+		end
+	end
+end
+DS.setManual = function(on)
+	manualDesync = on
+	if not on and not getgenv().desync then
+		stopSavedAnim()
+		restoreCameraAndRig(localPlayer.Character)
+	end
+end
+DS.isManual = function() return manualDesync end
+DS.stop = function()
+	dead = true
+	manualDesync, autoAnimEnabled = false, false
+	getgenv().desync = nil
+	for _, c in ipairs(C) do pcall(function() c:Disconnect() end) end
+	for _, c in pairs(enemyConns) do pcall(function() c:Disconnect() end) end
+	for _, c in pairs(enemyCharConns) do pcall(function() c:Disconnect() end) end
+	stopSavedAnim()
+	restoreCameraAndRig(localPlayer.Character)
+	pcall(function() desyncRig:Destroy() end)
+end
+end
+
+
+do
+	local mobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+	local key, listening, armed = nil, false, false
+	UI.Section(combat, "Ult desync")
+	UI.Toggle(combat, "Ult move desync", false, function(on) DS.setAuto(on) end)
+
+	-- "Desync keybind" button with the key input right next to it (PC only)
+	local f = row(combat, 36)
+	local function mk(xs, xo, ws, wo, txt)
+		local b = Instance.new("TextButton")
+		b.Position, b.Size = UDim2.new(xs, xo, 0, 0), UDim2.new(ws, wo, 1, 0)
+		b.BackgroundTransparency = 1
+		b.Text, b.TextSize, b.TextColor3, b.Font = txt, 13, GOLD, FONT_B
+		b.AutoButtonColor = false
+		b.Parent = f
+		return b
+	end
+	local mainB = mk(0, 0, mobile and 1 or 0.55, 0, "Desync keybind: OFF")
+	local keyB
+	local function paint()
+		if mobile then
+			mainB.Text = DS.isManual() and "Desync: ON" or "Desync: OFF"
+		else
+			mainB.Text = armed and "Desync keybind: ON" or "Desync keybind: OFF"
+		end
+		mainB.TextColor3 = (armed or (mobile and DS.isManual())) and GOLD or SUBTEXT
+	end
+	paint()
+	track(mainB.MouseButton1Click:Connect(function()
+		if mobile then
+			DS.setManual(not DS.isManual())
+		else
+			armed = not armed
+			if not armed then DS.setManual(false) end
+		end
+		paint()
+	end))
+	if not mobile then
+		local div = Instance.new("Frame")
+		div.Position, div.Size = UDim2.new(0.55, 0, 0.2, 0), UDim2.new(0, 1, 0.6, 0)
+		div.BackgroundColor3, div.BorderSizePixel = GOLD_DIM, 0
+		div.Parent = f
+		keyB = mk(0.55, 1, 0.45, -1, "Key: none")
+		track(keyB.MouseButton1Click:Connect(function()
+			listening = true
+			keyB.Text = "Press a key..."
+		end))
+		track(UserInputService.InputBegan:Connect(function(input, gp)
+			if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+			if listening then
+				listening = false
+				if input.KeyCode == Enum.KeyCode.Escape then
+					keyB.Text = key and ("Key: " .. key.Name) or "Key: none"
+				else
+					key = input.KeyCode
+					keyB.Text = "Key: " .. key.Name
+				end
+				return
+			end
+			if gp or not armed or not key or input.KeyCode ~= key then return end
+			if UserInputService:GetFocusedTextBox() then return end
+			DS.setManual(not DS.isManual())
+			mainB.Text = DS.isManual() and "Desync keybind: ON (active)" or "Desync keybind: ON"
+		end))
+	end
+end
+
+selectTab("Dashboard")
+
+-- minimize / close ---------------------------------------------------------------
+local minimized = false
+track(minBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	if not minimized then body.Visible = true end
+	local tw = TweenService:Create(main, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {
+		Size = UDim2.new(0, W, 0, minimized and (TOP + 1) or H),
+	})
+	tw.Completed:Connect(function()
+		if minimized then body.Visible = false end
+	end)
+	tw:Play()
+end))
+
+getgenv().AetherStop = function()
+	pcall(DS.stop)
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	conns = {}
+	if gui then gui:Destroy() end
+end
+closeBtn.MouseButton1Click:Connect(function() getgenv().AetherStop() end)
+
+-- the component kit stays reachable for adding features later
+getgenv().AetherUI = UI
