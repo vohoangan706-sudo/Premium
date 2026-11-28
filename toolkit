@@ -534,7 +534,7 @@ UI.AddTab("Main")
 local combat = UI.AddTab("Combat")
 UI.AddTab("Movement")
 local tele = UI.AddTab("Teleport")
-UI.AddTab("Limited emote")
+local emo = UI.AddTab("Limited emote")
 local misc = UI.AddTab("Misc")
 
 -- dashboard ---------------------------------------------------------------------
@@ -2286,7 +2286,7 @@ do
 	-- selection bar + "Get tool" ----------------------------------------------------
 	local tools = {}
 	UI.Section(tele, "Locations")
-	local locDD = UI.Dropdown(tele, "Location", NAMES, NAMES[1], nil)
+	local locDD = UI.Dropdown(tele, "Location", NAMES, NAMES[1], function(name) goTo(name) end)   -- pressing a location teleports right away
 	UI.Button(tele, "Get tool", function()
 		local name = locDD.Get()
 		local bp = me:FindFirstChildOfClass("Backpack")
@@ -2377,6 +2377,118 @@ do
 	TP.stop = function()
 		for _, t in ipairs(tools) do pcall(function() t:Destroy() end) end
 		if plat then pcall(function() plat:Destroy() end) end
+	end
+end
+
+-- EMOTES (Limited emote tab) -----------------------------------------------------
+-- Client-side only. Emote ownership/purchases are checked by the game's server, so this cannot unlock anything there.
+-- It scans for emote animations the client can see, then gives you hotbar tools that play them on your character.
+-- The scan is a best guess: it has not been checked against TSB's real emote storage.
+local EM = {}
+do
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	local LIMITED = { "Boundless Rage", "Inner Rage", "Final Stand", "Lifeform", "Life Form", "Shadow Eruption", "True Aura",
+		"Eternal Seal", "Last Will", "Speedster", "Lightning Blitz", "Wombo Combo", "Omega Barrage", "Pocket Dimension",
+		"Final Spark", "The Strongest", "Beast Form", "Divine Form", "The Fallen", "My Brother", "Emerge", "Lifetime Barrage" }
+	local function norm(n) return (n:lower():gsub("[^%a]", "")) end
+	local LIM = {}
+	for _, n in ipairs(LIMITED) do LIM[norm(n)] = true end
+
+	local function underEmote(inst, root)
+		local c = inst
+		while c and c ~= root do
+			if c.Name:lower():find("emote") then return true end
+			c = c.Parent
+		end
+		return false
+	end
+
+	-- returns { normal = {name = id}, limited = {name = id} }
+	local function scan()
+		local out = { normal = {}, limited = {} }
+		for _, root in ipairs({ ReplicatedStorage, me }) do
+			for _, d in ipairs(root:GetDescendants()) do
+				if d:IsA("Animation") and d.AnimationId ~= "" and underEmote(d, root) then
+					local bucket = LIM[norm(d.Name)] and out.limited or out.normal
+					if bucket[d.Name] == nil then bucket[d.Name] = d.AnimationId end
+				end
+			end
+		end
+		return out
+	end
+
+	local function sortedNames(t, withAll)
+		local n = {}
+		for k in pairs(t) do n[#n + 1] = k end
+		table.sort(n)
+		if #n == 0 then return { "(none found)" } end
+		if withAll then table.insert(n, 1, "All") end
+		return n
+	end
+
+	local function notify(text)
+		pcall(function() game:GetService("StarterGui"):SetCore("SendNotification", { Title = "Aetherfinix", Text = text, Duration = 4 }) end)
+	end
+
+	local tools = {}
+	local function giveTool(name, id)
+		local bp = me:FindFirstChildOfClass("Backpack")
+		if not bp then return false end
+		local toolName = "Emote - " .. name
+		if bp:FindFirstChild(toolName) or (me.Character and me.Character:FindFirstChild(toolName)) then return false end
+		local t = Instance.new("Tool")
+		t.Name, t.RequiresHandle, t.CanBeDropped = toolName, false, false
+		t.ToolTip = "Plays the " .. name .. " emote (press again to stop)"
+		local track
+		t.Activated:Connect(function()
+			if track and track.IsPlaying then track:Stop() return end
+			local hum = me.Character and me.Character:FindFirstChildOfClass("Humanoid")
+			local animator = hum and (hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator", 2))
+			if not animator then return end
+			local a = Instance.new("Animation")
+			a.AnimationId = id
+			local ok, tr = pcall(function() return animator:LoadAnimation(a) end)
+			if not ok or not tr then notify("Could not load " .. name) return end
+			track = tr
+			track.Priority = Enum.AnimationPriority.Action4
+			track:Play()
+		end)
+		t.Parent = bp
+		tools[#tools + 1] = t
+		return true
+	end
+
+	local found = scan()
+	local function section(kind, label)
+		local dd
+		dd = UI.Dropdown(emo, label, sortedNames(found[kind], true), nil, nil)
+		UI.Button(emo, "Get " .. kind .. " emote", function()
+			found = scan()
+			local pool = found[kind]
+			local names = sortedNames(pool, true)
+			if names[1] == "(none found)" then
+				dd.Refresh(names)
+				notify("No " .. kind .. " emotes found on your client")
+				return
+			end
+			local pick = dd.Get()
+			dd.Refresh(names, (pool[pick] or pick == "All") and pick or nil)
+			local n = 0
+			if pick == "All" or not pool[pick] then
+				if pick ~= "All" then pick = "All" end
+				for name, id in pairs(pool) do if giveTool(name, id) then n += 1 end end
+			else
+				if giveTool(pick, pool[pick]) then n = 1 end
+			end
+			notify(n > 0 and ("Added " .. n .. " emote tool(s)") or "Already in your hotbar")
+		end)
+	end
+	UI.Section(emo, "Emotes")
+	section("normal", "Normal emotes")
+	section("limited", "Limited emotes")
+
+	EM.stop = function()
+		for _, t in ipairs(tools) do pcall(function() t:Destroy() end) end
 	end
 end
 
@@ -2538,6 +2650,7 @@ getgenv().AetherStop = function()
 	pcall(DS.stop)
 	pcall(FPS.stop)
 	pcall(TP.stop)
+	pcall(EM.stop)
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	conns = {}
 	if gui then gui:Destroy() end
