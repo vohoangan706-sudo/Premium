@@ -2672,17 +2672,31 @@ do
 	local hb
 	local lastSafe
 	local lastFix = 0
+	local prevPos
+	local MAX_SPEED, MAX_SPIN, MAX_JUMP = 200, 50, 60
 	local function floorGuard()
 		local c = me.Character
 		local r = c and c:FindFirstChild("HumanoidRootPart")
 		local hum = c and c:FindFirstChildOfClass("Humanoid")
-		if not (r and hum) or hum.Health <= 0 then lastSafe = nil return end
+		if not (r and hum) or hum.Health <= 0 then lastSafe, prevPos = nil, nil return end
 		local now = os.clock()
 		-- skip right after the toolkit's own teleports (Void, Safe zone...) and while desync is spoofing your position
 		if (getgenv().AetherTpAt and now - getgenv().AetherTpAt < 1.5) or getgenv().desync ~= nil or DS.isManual() then
-			lastSafe = nil
+			lastSafe, prevPos = nil, nil
 			return
 		end
+		-- fling protection (also while ragdolled): zero any part that spikes in speed or spin, and undo a one-frame throw
+		local jumped = prevPos and (r.Position - prevPos).Magnitude > MAX_JUMP
+		if jumped then
+			r.CFrame = CFrame.new(prevPos) * (r.CFrame - r.CFrame.Position)
+		end
+		for _, d in ipairs(c:GetDescendants()) do
+			if d:IsA("BasePart") and (jumped or d.AssemblyLinearVelocity.Magnitude > MAX_SPEED or d.AssemblyAngularVelocity.Magnitude > MAX_SPIN) then
+				d.AssemblyLinearVelocity = Vector3.zero
+				d.AssemblyAngularVelocity = Vector3.zero
+			end
+		end
+		prevPos = r.Position
 		if hum.FloorMaterial ~= Enum.Material.Air then
 			lastSafe = r.CFrame
 			return
