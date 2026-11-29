@@ -2773,6 +2773,66 @@ do
 	UI.Toggle(misc, "Anti fling (noclip yourself)", false, set)
 end
 
+-- ANTI FLING 2: REWIND (Misc tab) ------------------------------------------------
+-- Heartbeat: remembers where you were ~0.01s ago. If you move faster than any normal move could (a fling),
+-- you are teleported straight back to that spot and your velocity is zeroed.
+local AF2 = {}
+do
+	local hb
+	local history = {}            -- { t = time, cf = CFrame }
+	local LAG = 0.01              -- how far back the rewind goes
+	local MAX_SPEED = 500         -- studs per second that counts as a fling
+	local MIN_DIST = 3            -- ignore tiny moves
+
+	local function tick_()
+		local c = me.Character
+		local r = c and c:FindFirstChild("HumanoidRootPart")
+		local hum = c and c:FindFirstChildOfClass("Humanoid")
+		if not (r and hum) or hum.Health <= 0 then history = {} return end
+		local now = os.clock()
+		-- not while the toolkit teleports you on purpose, or while desync is spoofing your position
+		if (getgenv().AetherTpAt and now - getgenv().AetherTpAt < 1.5) or getgenv().desync ~= nil or DS.isManual() then
+			history = {}
+			return
+		end
+		-- the newest entry that is at least LAG old
+		local back
+		for i = #history, 1, -1 do
+			if now - history[i].t >= LAG then back = history[i] break end
+		end
+		if back then
+			local dist = (r.Position - back.cf.Position).Magnitude
+			local dt = math.max(now - back.t, 1 / 240)
+			if dist > MIN_DIST and dist / dt > MAX_SPEED then
+				r.CFrame = back.cf
+				for _, d in ipairs(c:GetDescendants()) do
+					if d:IsA("BasePart") then
+						d.AssemblyLinearVelocity = Vector3.zero
+						d.AssemblyAngularVelocity = Vector3.zero
+					end
+				end
+				return   -- keep the old history, do not record the thrown position
+			end
+		end
+		history[#history + 1] = { t = now, cf = r.CFrame }
+		while #history > 30 do table.remove(history, 1) end
+	end
+
+	local function set(v)
+		if v then
+			if hb then return end
+			history = {}
+			hb = RunService.Heartbeat:Connect(function() pcall(tick_) end)
+		else
+			if hb then hb:Disconnect() hb = nil end
+			history = {}
+		end
+	end
+	AF2.stop = function() set(false) end
+
+	UI.Toggle(misc, "Anti fling 2 (rewind 0.01s)", false, set)
+end
+
 selectTab("Dashboard")
 
 -- minimize / close ---------------------------------------------------------------
@@ -2795,6 +2855,7 @@ getgenv().AetherStop = function()
 	pcall(TP.stop)
 	pcall(EM.stop)
 	pcall(AF.stop)
+	pcall(AF2.stop)
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	conns = {}
 	if gui then gui:Destroy() end
