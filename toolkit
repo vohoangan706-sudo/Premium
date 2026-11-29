@@ -3095,7 +3095,7 @@ do
 	-- Workspace flags. "NoDashCooldown" and "NoFatigue" come from an open-source TSB script that sets exactly these;
 	-- TSB's Private Server+ has matching "No Dash Cooldown" / "No Ragdoll" toggles. "NoRagdoll" is my guess from that naming.
 	-- A flag only works if TSB's client scripts read it, which I could not check.
-	local ATTR = { ["No dash cd"] = "NoDashCooldown", ["No Fatigue"] = "NoFatigue", ["Anti ragdoll"] = "NoRagdoll" }
+	local ATTR = { ["No dash cd"] = "NoDashCooldown", ["Anti ragdoll"] = "NoRagdoll" }
 	local applied = {}
 	local function syncAttrs()
 		for opt, attr in pairs(ATTR) do
@@ -3108,8 +3108,52 @@ do
 			end
 		end
 	end
+	-- No Fatigue = hide the cooldown indicators (the "Cooldown" frames on the hotbar)
+	local cdFrames, hiddenCd = {}, {}
+	local function watchCd(d)
+		if d.Name == "Cooldown" and d:IsA("GuiObject") then cdFrames[#cdFrames + 1] = d end
+	end
+	local pg = me:WaitForChild("PlayerGui")
+	for _, d in ipairs(pg:GetDescendants()) do watchCd(d) end
+	track(pg.DescendantAdded:Connect(watchCd))
+	local function syncIndicators()
+		local on = sel["No Fatigue"]
+		for i = #cdFrames, 1, -1 do
+			local d = cdFrames[i]
+			if not d.Parent then
+				table.remove(cdFrames, i)
+				hiddenCd[d] = nil
+			elseif on then
+				if d.Visible then hiddenCd[d] = true d.Visible = false end
+			elseif hiddenCd[d] then
+				d.Visible = true
+				hiddenCd[d] = nil
+			end
+		end
+	end
+
+	-- No dash endlag (EXPERIMENTAL): if you press Q again inside the ~0.3s window where the game ignores it,
+	-- the dash is sent straight to the server through the Communicate remote, the same way the Project Yielding file does it.
+	local lastQ = 0
+	track(UserInputService.InputBegan:Connect(function(input, gp)
+		if gp or not sel["No dash endlag"] or input.KeyCode ~= Enum.KeyCode.Q then return end
+		local now = os.clock()
+		local inWindow = now - lastQ < 0.4
+		lastQ = now
+		if not inWindow then return end
+		local c = me.Character
+		local comm = c and c:FindFirstChild("Communicate")
+		if not comm then return end
+		local dir = Enum.KeyCode.W
+		if UserInputService:IsKeyDown(Enum.KeyCode.A) then dir = Enum.KeyCode.A
+		elseif UserInputService:IsKeyDown(Enum.KeyCode.D) then dir = Enum.KeyCode.D
+		elseif UserInputService:IsKeyDown(Enum.KeyCode.S) then dir = Enum.KeyCode.S end
+		pcall(comm.FireServer, comm, { Dash = dir, Key = Enum.KeyCode.Q, Goal = "KeyPress" })
+	end))
+
 	track(RunService.Heartbeat:Connect(function()
 		pcall(syncAttrs)
+		pcall(syncIndicators)
 		pcall(function()
 			local c = me.Character
 			local hum = c and c:FindFirstChildOfClass("Humanoid")
@@ -3220,6 +3264,7 @@ do
 	MX.stop = function()
 		sel = {}
 		pcall(syncAttrs)
+		pcall(syncIndicators)
 	end
 end
 
