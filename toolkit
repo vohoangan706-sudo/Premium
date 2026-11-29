@@ -2631,61 +2631,31 @@ do
 end
 
 -- ANTI FLING (Misc tab) ----------------------------------------------------------
--- 1) other players' character parts stop colliding with you, so they cannot shove or fling you by touch
--- 2) if you suddenly spin or move at an extreme speed, your velocity is zeroed
+-- Noclips only your own character, so other players cannot collide with you or fling you.
+-- Walking still uses the humanoid's floor check, so you keep standing on the ground.
 local AF = {}
 do
-	local on = false
 	local conn
-	local original = {}          -- part -> its original CanCollide
-	local MAX_SPIN, MAX_SPEED = 60, 300
-
+	local was = {}               -- part -> true if it was solid before
 	local function restore()
-		for part, v in pairs(original) do
-			if part.Parent then pcall(function() part.CanCollide = v end) end
+		for part in pairs(was) do
+			if part.Parent then pcall(function() part.CanCollide = true end) end
 		end
-		original = {}
+		was = {}
 	end
-
-	local function step()
-		local c = me.Character
-		local r = c and c:FindFirstChild("HumanoidRootPart")
-		-- if you are standing on another player, keep that player solid so you do not fall through them
-		local under
-		if r then
-			local rp = RaycastParams.new()
-			rp.FilterType = Enum.RaycastFilterType.Exclude
-			rp.FilterDescendantsInstances = { c }
-			local hit = workspace:Raycast(r.Position, Vector3.new(0, -8, 0), rp)
-			if hit then under = hit.Instance:FindFirstAncestorOfClass("Model") end
-		end
-		for _, pl in ipairs(Players:GetPlayers()) do
-			local ch = pl ~= me and pl.Character
-			if ch then
-				local solid = (ch == under)
-				for _, d in ipairs(ch:GetDescendants()) do
-					if d:IsA("BasePart") then
-						if solid then
-							if original[d] then d.CanCollide = true end
-						elseif d.CanCollide then
-							if original[d] == nil then original[d] = true end
-							d.CanCollide = false
-						end
+	local function set(v)
+		if v then
+			if conn then return end
+			conn = RunService.Stepped:Connect(function()
+				local c = me.Character
+				if not c then return end
+				for _, d in ipairs(c:GetDescendants()) do
+					if d:IsA("BasePart") and d.CanCollide then
+						was[d] = true
+						d.CanCollide = false
 					end
 				end
-			end
-		end
-		if r and (r.AssemblyAngularVelocity.Magnitude > MAX_SPIN or r.AssemblyLinearVelocity.Magnitude > MAX_SPEED) then
-			r.AssemblyAngularVelocity = Vector3.zero
-			r.AssemblyLinearVelocity = Vector3.zero
-		end
-	end
-
-	local function set(v)
-		if v == on then return end
-		on = v
-		if on then
-			conn = RunService.Stepped:Connect(function() pcall(step) end)
+			end)
 		else
 			if conn then conn:Disconnect() conn = nil end
 			restore()
@@ -2694,7 +2664,7 @@ do
 	AF.stop = function() set(false) end
 
 	UI.Section(misc, "Anti fling")
-	UI.Toggle(misc, "Anti fling", false, set)
+	UI.Toggle(misc, "Anti fling (noclip yourself)", false, set)
 end
 
 selectTab("Dashboard")
