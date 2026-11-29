@@ -3317,29 +3317,58 @@ do
 		end
 	end
 
-	local function sweep()
-		if next(banned) == nil then return end
-		for _, d in ipairs(CoreGui:GetDescendants()) do
-			if d:IsA("GuiObject") then
-				for id, b in pairs(banned) do
-					local pl = b.player
-					local hit = d.Name == ("p_" .. id) or d.Name:find(tostring(id), 1, true)
-					if not hit and (d:IsA("TextLabel") or d:IsA("TextButton")) then
-						local t = d.Text
-						hit = t == pl.Name or t == pl.DisplayName or t == ("@" .. pl.Name)
-					end
-					if hit then
-						if d.Visible then d.Visible = false end
-						hiddenGui[d] = true
-					end
-				end
+	-- the whole row a gui element belongs to: the nearest ancestor that sits in a list / grid layout
+	local function rowOf(d)
+		local cur = d
+		for _ = 1, 8 do
+			local parent = cur.Parent
+			if not parent or parent == CoreGui then break end
+			if parent:FindFirstChildOfClass("UIListLayout") or parent:FindFirstChildOfClass("UIGridLayout") then
+				return cur
+			end
+			cur = parent
+		end
+		return d
+	end
+	local function hideGui(d, id)
+		if d.Visible then d.Visible = false end
+		hiddenGui[d] = id
+	end
+	-- hide the whole entry (frame, avatar and name) of a banned player, so the list closes up as if they never joined
+	local function checkGui(d)
+		if not d:IsA("GuiObject") or hiddenGui[d] then return end
+		for id, b in pairs(banned) do
+			local pl = b.player
+			local sid = tostring(id)
+			local hit = d.Name == ("p_" .. sid) or d.Name:find(sid, 1, true)
+			if not hit and (d:IsA("TextLabel") or d:IsA("TextButton")) then
+				local t = d.Text
+				hit = t == pl.Name or t == pl.DisplayName or t == ("@" .. pl.Name)
+			end
+			if not hit and (d:IsA("ImageLabel") or d:IsA("ImageButton")) then
+				hit = d.Image:find("id=" .. sid, 1, true) or d.Image:find("/" .. sid, 1, true)
+			end
+			if hit then
+				hideGui(rowOf(d), id)
+				return
 			end
 		end
 	end
+	local function sweep()
+		if next(banned) == nil then return end
+		for _, d in ipairs(CoreGui:GetDescendants()) do checkGui(d) end
+		-- keep rows hidden if the game shows them again
+		for d in pairs(hiddenGui) do
+			if d.Parent and d.Visible then d.Visible = false end
+		end
+	end
+	track(CoreGui.DescendantAdded:Connect(function(d)
+		if next(banned) then task.defer(function() pcall(checkGui, d) end) end
+	end))
 	local acc = 0
 	track(RunService.Heartbeat:Connect(function(dt)
 		acc += dt
-		if acc < 0.4 then return end
+		if acc < 0.3 then return end
 		acc = 0
 		pcall(sweep)
 		for id in pairs(banned) do pcall(hideCharacter, id) end
@@ -3388,6 +3417,36 @@ do
 		pcall(sweep)
 		localMessage("[Server]: " .. pl.Name .. " got banned: " .. reason)
 		nameBox.Text, reasonBox.Text = "", ""
+	end)
+
+	-- Unban uses the same name box: brings the player back on your screen
+	local function unban(id)
+		local b = banned[id]
+		if not b then return end
+		if b.conn then b.conn:Disconnect() end
+		local ch = b.player.Character
+		if ch and ch.Parent == store and b.origParent then pcall(function() ch.Parent = b.origParent end) end
+		for d, hid in pairs(hiddenGui) do
+			if hid == id then
+				if d.Parent then pcall(function() d.Visible = true end) end
+				hiddenGui[d] = nil
+			end
+		end
+		banned[id] = nil
+	end
+	UI.Button(mainTab, "Unban", function()
+		local q = nameBox.Text:lower():gsub("^%s+", ""):gsub("%s+$", "")
+		if q == "" then notify("Type the player name to unban") return end
+		local found
+		for id, b in pairs(banned) do
+			local pl = b.player
+			if pl.Name:lower():sub(1, #q) == q or pl.DisplayName:lower():sub(1, #q) == q then found = id break end
+		end
+		if not found then notify("No banned player matches that name") return end
+		local name = banned[found].player.Name
+		unban(found)
+		nameBox.Text = ""
+		notify(name .. " is back on your screen")
 	end)
 
 	-- a banned player who leaves is forgotten
