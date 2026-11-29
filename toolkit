@@ -3317,18 +3317,27 @@ do
 		end
 	end
 
-	-- the whole row a gui element belongs to: the nearest ancestor that sits in a list / grid layout
+	-- the whole card / row a gui element belongs to: climb to the OUTERMOST ancestor that sits in a list or grid layout
+	-- and is still card-sized (not wider than half the screen), stopping at the scrolling list itself.
+	local function layouted(p)
+		return p:FindFirstChildOfClass("UIListLayout") or p:FindFirstChildOfClass("UIGridLayout")
+			or p:FindFirstChildOfClass("UITableLayout") or p:FindFirstChildOfClass("UIPageLayout")
+	end
 	local function rowOf(d)
-		local cur = d
-		for _ = 1, 8 do
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+		local cur, best = d, d
+		for _ = 1, 16 do
 			local parent = cur.Parent
 			if not parent or parent == CoreGui then break end
-			if parent:FindFirstChildOfClass("UIListLayout") or parent:FindFirstChildOfClass("UIGridLayout") then
-				return cur
+			if layouted(parent) then
+				local sz = cur.AbsoluteSize
+				if sz.X > 0 and sz.X <= vp.X * 0.5 and sz.Y <= vp.Y * 0.6 then best = cur end
+				if parent:IsA("ScrollingFrame") then break end
 			end
 			cur = parent
 		end
-		return d
+		return best
 	end
 	local function hideGui(d, id)
 		if d.Visible then d.Visible = false end
@@ -3349,7 +3358,7 @@ do
 				hit = d.Image:find("id=" .. sid, 1, true) or d.Image:find("/" .. sid, 1, true)
 			end
 			if hit then
-				hideGui(rowOf(d), id)
+				hideGui(d.Name == ("p_" .. sid) and d or rowOf(d), id)
 				return
 			end
 		end
