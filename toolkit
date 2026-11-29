@@ -483,6 +483,88 @@ function UI.Dropdown(page, text, options, default, callback)
 	}
 end
 
+-- multi-select dropdown: a button showing a summary, options with check marks underneath
+-- summary: "..." when nothing is chosen, the names when 1-5 are chosen, "Various" above 5
+function UI.MultiDropdown(page, options, callback)
+	local HEAD, ITEM = 36, 26
+	local f = row(page, HEAD)
+	local head = Instance.new("TextButton")
+	head.Size, head.Position = UDim2.new(1, -24, 0, 24), UDim2.new(0, 12, 0, 6)
+	head.BackgroundColor3, head.BorderSizePixel = FILL, 0
+	head.TextSize, head.TextColor3, head.Font, head.AutoButtonColor = 12, GOLD, FONT_B, false
+	head.TextTruncate = Enum.TextTruncate.AtEnd
+	head.Parent = f
+	round(head, 6)
+	local headStroke = stroke(head, GOLD, 1, 1)
+	local chosen, open = {}, false
+	local function count() local n = 0 for _ in pairs(chosen) do n += 1 end return n end
+	local function summary()
+		local n = count()
+		if n == 0 then return "..." end
+		if n > 5 then return "Various" end
+		local names = {}
+		for _, o in ipairs(options) do if chosen[o] then names[#names + 1] = o end end
+		return table.concat(names, ", ")
+	end
+	local function setText() head.Text = summary() .. (open and "  ^" or "  v") end
+	setText()
+	local list = Instance.new("Frame")
+	list.Size, list.Position = UDim2.new(1, -24, 0, #options * ITEM), UDim2.new(0, 12, 0, HEAD + 2)
+	list.BackgroundTransparency = 1
+	list.Parent = f
+	Instance.new("UIListLayout").Parent = list
+
+	local SLIDE = TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+	local FADE = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local items = {}
+	local function paint(opt)
+		local o = items[opt]
+		o.Text = (chosen[opt] and "[x]  " or "[  ]  ") .. opt
+		o.TextColor3 = chosen[opt] and GOLD or TEXT
+		o.Font = chosen[opt] and FONT_B or FONT
+	end
+	local function setOpen(state)
+		open = state
+		setText()
+		TweenService:Create(f, SLIDE, { Size = UDim2.new(1, -6, 0, open and (HEAD + 4 + #options * ITEM) or HEAD) }):Play()
+		TweenService:Create(headStroke, FADE, { Transparency = open and 0.2 or 1 }):Play()
+		for i, opt in ipairs(options) do
+			local o = items[opt]
+			if open then
+				o.TextTransparency = 1
+				task.delay((i - 1) * 0.04, function()
+					if open and o.Parent then TweenService:Create(o, FADE, { TextTransparency = 0 }):Play() end
+				end)
+			else
+				TweenService:Create(o, FADE, { TextTransparency = 1 }):Play()
+			end
+		end
+	end
+	for _, opt in ipairs(options) do
+		local o = Instance.new("TextButton")
+		o.Size = UDim2.new(1, 0, 0, ITEM)
+		o.BackgroundColor3, o.BackgroundTransparency, o.BorderSizePixel = FILL, 1, 0
+		o.TextSize, o.TextXAlignment, o.TextTransparency, o.AutoButtonColor = 12, Enum.TextXAlignment.Left, 1, false
+		o.Parent = list
+		round(o, 6)
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 8)
+		pad.Parent = o
+		items[opt] = o
+		paint(opt)
+		track(o.MouseEnter:Connect(function() TweenService:Create(o, FADE, { BackgroundTransparency = 0.45 }):Play() end))
+		track(o.MouseLeave:Connect(function() TweenService:Create(o, FADE, { BackgroundTransparency = 1 }):Play() end))
+		track(o.MouseButton1Click:Connect(function()
+			chosen[opt] = (not chosen[opt]) or nil      -- stays open so several can be picked
+			paint(opt)
+			setText()
+			if callback then task.spawn(callback, chosen) end
+		end))
+	end
+	track(head.MouseButton1Click:Connect(function() setOpen(not open) end))
+	return { Get = function() return chosen end }
+end
+
 -- tabs ------------------------------------------------------------------------
 local tabs, order, current = {}, {}, nil
 
@@ -532,7 +614,7 @@ end))
 local dash = UI.AddTab("Dashboard")
 UI.AddTab("Main")
 local combat = UI.AddTab("Combat")
-UI.AddTab("Movement")
+local move = UI.AddTab("Movement")
 local tele = UI.AddTab("Teleport")
 local emo = UI.AddTab("Limited emote")
 local misc = UI.AddTab("Misc")
@@ -2624,11 +2706,11 @@ do
 		sync()
 	end
 
-	UI.Toggle(misc, "1. Max (everything below + hide Thrown)", false, function(on) flags.max = on sync() end)
-	UI.Toggle(misc, "2. Disable effects (particles, trails, beams)", false, function(on) flags.effects = on sync() end)
+	UI.Toggle(misc, "1. Max", false, function(on) flags.max = on sync() end)
+	UI.Toggle(misc, "2. Disable effects", false, function(on) flags.effects = on sync() end)
 	UI.Toggle(misc, "3. Mute all sounds", false, function(on) flags.sounds = on sync() end)
-	UI.Toggle(misc, "4. Hide map (trees, grass, walls, trash)", false, function(on) flags.map = on sync() end)
-	UI.Toggle(misc, "5. Simple lighting (no shadows / bloom / blur)", false, function(on) flags.light = on sync() end)
+	UI.Toggle(misc, "4. Hide map", false, function(on) flags.map = on sync() end)
+	UI.Toggle(misc, "5. Simple lighting", false, function(on) flags.light = on sync() end)
 end
 
 -- ANTI FLING (Misc tab) ----------------------------------------------------------
@@ -2833,6 +2915,314 @@ do
 	UI.Toggle(misc, "Anti fling 2 (rewind 0.01s)", false, set)
 end
 
+-- MOVEMENT (Movement tab) --------------------------------------------------------
+local MV = {}
+do
+	local floatOn, walkOn, jumpOn, noclipOn, ragProtect = false, false, false, false, true
+	local walkVal, jumpVal = 32, 80
+	local FALL = 8                       -- studs per second you sink while Float is on
+	local origWS, origJP, origUse = {}, {}, {}
+	local was, solidUntil = {}, 0
+
+	-- ragdoll / physics states, where the humanoid stops holding you up
+	local function isRag(hum, c)
+		local st = hum:GetState()
+		if hum.PlatformStand or st == Enum.HumanoidStateType.Physics or st == Enum.HumanoidStateType.Ragdoll
+			or st == Enum.HumanoidStateType.FallingDown or st == Enum.HumanoidStateType.PlatformStanding then
+			return true
+		end
+		for k in pairs(c:GetAttributes()) do
+			if k:lower():find("ragdoll") then return true end
+		end
+		for _, ch in ipairs(c:GetChildren()) do
+			if ch.Name:lower():find("ragdoll") then return true end
+		end
+		return false
+	end
+
+	local function restoreStats()
+		for h, v in pairs(origWS) do if h.Parent and not walkOn then h.WalkSpeed = v end end
+		for h, v in pairs(origJP) do
+			if h.Parent and not jumpOn then
+				h.UseJumpPower = origUse[h]
+				h.JumpPower = v
+			end
+		end
+		if not walkOn then origWS = {} end
+		if not jumpOn then origJP, origUse = {}, {} end
+	end
+	local function restoreCollide()
+		for part in pairs(was) do
+			if part.Parent then pcall(function() part.CanCollide = true end) end
+		end
+		was = {}
+	end
+
+	track(RunService.Heartbeat:Connect(function()
+		pcall(function()
+			local c = me.Character
+			local hum = c and c:FindFirstChildOfClass("Humanoid")
+			local r = c and c:FindFirstChild("HumanoidRootPart")
+			if not hum or hum.Health <= 0 then return end
+			if walkOn then
+				if origWS[hum] == nil then origWS[hum] = hum.WalkSpeed end
+				hum.WalkSpeed = walkVal
+			end
+			if jumpOn then
+				if origJP[hum] == nil then origJP[hum], origUse[hum] = hum.JumpPower, hum.UseJumpPower end
+				hum.UseJumpPower = true
+				hum.JumpPower = jumpVal
+			end
+			-- Float: while in the air, cap how fast you fall so you drift down slowly
+			if floatOn and r and hum.FloorMaterial == Enum.Material.Air and getgenv().desync == nil and not DS.isManual()
+				and not isRag(hum, c) then
+				local v = r.AssemblyLinearVelocity
+				if v.Y < -FALL then r.AssemblyLinearVelocity = Vector3.new(v.X, -FALL, v.Z) end
+			end
+		end)
+	end))
+
+	track(RunService.Stepped:Connect(function()
+		if not noclipOn then return end
+		pcall(function()
+			local c = me.Character
+			local hum = c and c:FindFirstChildOfClass("Humanoid")
+			if not hum then return end
+			-- ragdolled: turn collision on at once so you do not fall through, off again shortly after you stand up
+			if ragProtect and isRag(hum, c) then solidUntil = os.clock() + 0.3 end
+			if os.clock() < solidUntil then
+				for part in pairs(was) do
+					if part.Parent then part.CanCollide = true end
+				end
+				return
+			end
+			for _, d in ipairs(c:GetDescendants()) do
+				if d:IsA("BasePart") and d.CanCollide then
+					was[d] = true
+					d.CanCollide = false
+				end
+			end
+		end)
+	end))
+
+	MV.stop = function()
+		floatOn, walkOn, jumpOn, noclipOn = false, false, false, false
+		restoreStats()
+		restoreCollide()
+	end
+
+	UI.Section(move, "Movement")
+	UI.Toggle(move, "Float", false, function(on) floatOn = on end)
+	UI.Toggle(move, "Walk speed", false, function(on) walkOn = on restoreStats() end)
+	UI.Slider(move, "Speed", 16, 150, walkVal, function(v) walkVal = v end)
+	UI.Toggle(move, "Jump power", false, function(on) jumpOn = on restoreStats() end)
+	UI.Slider(move, "Power", 50, 300, jumpVal, function(v) jumpVal = v end)
+	UI.Toggle(move, "Noclip", false, function(on)
+		noclipOn = on
+		if not on then restoreCollide() end
+	end)
+	UI.Toggle(move, "Fall through floor", true, function(on) ragProtect = on end)
+end
+
+-- MOVEMENT EXTRAS: "..." feature list + Hide body ----------------------------------
+-- Facts taken from the Project Yielding file: being ragdolled puts a "Ragdoll" or "RagdollSim" object in your character;
+-- a ragdoll cancel is sent through the character's "Communicate" remote as { Dash = S, Key = Q, Goal = "KeyPress" };
+-- "Freeze" and "NoRotate" objects in your character lock movement / turning.
+-- Web research: Q while ragdolled cancels it (hold A, D or S), you get ~0.5s stun immunity afterwards.
+-- TSB's real names for slow, fatigue, dash cooldown, endlag and landing are NOT known, so those options look for values /
+-- attributes on your character whose names contain matching words and reset them. If TSB uses other names they do nothing.
+local MX = {}
+do
+	local VIM = game:GetService("VirtualInputManager")
+	local StarterGui = game:GetService("StarterGui")
+	local sel = {}
+	local WORDS = {
+		["No dash endlag"] = { "dashend", "endlag", "dashlag" },
+		["No dash cd"] = { "dashcd", "dashcooldown", "dash_cd", "dashcool" },
+		["No Fatigue"] = { "fatigue" },
+		["No stun"] = { "stun" },
+		["No slow"] = { "slow" },
+		["No jumpdown loss"] = { "jumpdown", "landlag", "landingl" },
+	}
+	local OPTIONS = { "No dash endlag", "No dash cd", "No Fatigue", "No stun", "No slow", "No jumpdown loss", "Anti ragdoll", "Auto ragdoll cancel" }
+
+	local function notify(text)
+		pcall(function() StarterGui:SetCore("SendNotification", { Title = "Aetherfinix", Text = text, Duration = 4 }) end)
+	end
+	local function isRag(hum, c)
+		-- TSB marks a ragdoll with a "Ragdoll" / "RagdollSim" object in the character (seen in the Project Yielding file)
+		if c:FindFirstChild("Ragdoll", true) or c:FindFirstChild("RagdollSim", true) then return true end
+		local st = hum:GetState()
+		return hum.PlatformStand or st == Enum.HumanoidStateType.Physics or st == Enum.HumanoidStateType.Ragdoll
+			or st == Enum.HumanoidStateType.FallingDown or st == Enum.HumanoidStateType.PlatformStanding
+	end
+	local function matches(name, words)
+		name = name:lower()
+		for _, w in ipairs(words) do if name:find(w, 1, true) then return true end end
+		return false
+	end
+	-- reset every matching attribute / value on the character and on you
+	local function sweep(c, words)
+		for _, holder in ipairs({ c, me }) do
+			for k, v in pairs(holder:GetAttributes()) do
+				if matches(k, words) then
+					if type(v) == "boolean" and v then holder:SetAttribute(k, false)
+					elseif type(v) == "number" and v ~= 0 then holder:SetAttribute(k, 0) end
+				end
+			end
+		end
+		for _, d in ipairs(c:GetDescendants()) do
+			if d:IsA("ValueBase") and matches(d.Name, words) then
+				if d:IsA("BoolValue") and d.Value then d.Value = false
+				elseif (d:IsA("NumberValue") or d:IsA("IntValue")) and d.Value ~= 0 then d.Value = 0 end
+			end
+		end
+	end
+
+	local function key(code, down) pcall(function() VIM:SendKeyEvent(down, code, false, game) end) end
+	local function cancelRagdoll(c)
+		local comm = c:FindFirstChild("Communicate")
+		if comm then
+			-- same call the Project Yielding file uses for a back-dash ragdoll cancel
+			pcall(comm.FireServer, comm, { Dash = Enum.KeyCode.S, Key = Enum.KeyCode.Q, Goal = "KeyPress" })
+		else
+			key(Enum.KeyCode.S, true) key(Enum.KeyCode.Q, true)
+			task.wait(0.05)
+			key(Enum.KeyCode.Q, false) key(Enum.KeyCode.S, false)
+		end
+	end
+	local lastCancel = 0
+	-- Workspace flags. "NoDashCooldown" and "NoFatigue" come from an open-source TSB script that sets exactly these;
+	-- TSB's Private Server+ has matching "No Dash Cooldown" / "No Ragdoll" toggles. "NoRagdoll" is my guess from that naming.
+	-- A flag only works if TSB's client scripts read it, which I could not check.
+	local ATTR = { ["No dash cd"] = "NoDashCooldown", ["No Fatigue"] = "NoFatigue", ["Anti ragdoll"] = "NoRagdoll" }
+	local applied = {}
+	local function syncAttrs()
+		for opt, attr in pairs(ATTR) do
+			if sel[opt] then
+				if applied[attr] == nil then applied[attr] = { workspace:GetAttribute(attr) } end
+				if workspace:GetAttribute(attr) ~= true then workspace:SetAttribute(attr, true) end
+			elseif applied[attr] then
+				workspace:SetAttribute(attr, applied[attr][1])
+				applied[attr] = nil
+			end
+		end
+	end
+	track(RunService.Heartbeat:Connect(function()
+		pcall(syncAttrs)
+		pcall(function()
+			local c = me.Character
+			local hum = c and c:FindFirstChildOfClass("Humanoid")
+			if not hum or hum.Health <= 0 then return end
+			for name, words in pairs(WORDS) do
+				if sel[name] then sweep(c, words) end
+			end
+			if sel["No slow"] and hum.WalkSpeed < 16 then hum.WalkSpeed = 16 end
+			if sel["No stun"] then
+				-- "Freeze" / "NoRotate" objects lock movement and turning (the Project Yielding file removes them the same way)
+				for _, n in ipairs({ "Freeze", "NoRotate" }) do
+					local o = c:FindFirstChild(n)
+					if o then o:Destroy() end
+				end
+			end
+			local rag = (sel["Anti ragdoll"] or sel["Auto ragdoll cancel"]) and isRag(hum, c)
+			if rag and sel["Anti ragdoll"] then
+				sweep(c, { "ragdoll" })
+				hum.PlatformStand = false
+				hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+			end
+			-- ragdoll cancel: back dash through the Communicate remote (falls back to pressing S + Q)
+			if rag and sel["Auto ragdoll cancel"] and os.clock() - lastCancel > 0.4 then
+				lastCancel = os.clock()
+				task.spawn(cancelRagdoll, c)
+			end
+		end)
+	end))
+
+	UI.Section(move, "Extras")
+	UI.MultiDropdown(move, OPTIONS, function(chosen) sel = chosen end)
+
+	-- Hide body: only works while you are dead. The body is sent to -10000y, then it tries to press the game's respawn button.
+	local function respawnNow()
+		local pg = me:FindFirstChildOfClass("PlayerGui")
+		if not pg then return false end
+		for _, d in ipairs(pg:GetDescendants()) do
+			if d:IsA("GuiButton") and d.Visible then
+				local t = d:IsA("TextButton") and d.Text or ""
+				if d.Name:lower():find("respawn") or t:lower():find("respawn") then
+					if firesignal then
+						pcall(firesignal, d.MouseButton1Click)
+						pcall(firesignal, d.Activated)
+					end
+					return true
+				end
+			end
+		end
+		return false
+	end
+	local function hideBody()
+		local c = me.Character
+		local hum = c and c:FindFirstChildOfClass("Humanoid")
+		local r = c and c:FindFirstChild("HumanoidRootPart")
+		if not hum or hum.Health > 0 then notify("Hide body only works while you are dead") return end
+		if not r then return end
+		local drop = Vector3.new(0, -10000 - r.Position.Y, 0)
+		for _ = 1, 6 do
+			for _, d in ipairs(c:GetDescendants()) do
+				if d:IsA("BasePart") then
+					d.CFrame = d.CFrame + drop
+					d.AssemblyLinearVelocity = Vector3.zero
+				end
+			end
+			RunService.Heartbeat:Wait()
+			drop = Vector3.new(0, -10000 - r.Position.Y, 0)
+		end
+		if not respawnNow() then notify("Body hidden. No respawn button found, so the game's own respawn applies") end
+	end
+
+	local mobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+	local hideKey, listening = nil, false
+	local f = row(move, 36)
+	local function mk(xs, xo, ws, wo, txt)
+		local b = Instance.new("TextButton")
+		b.Position, b.Size = UDim2.new(xs, xo, 0, 0), UDim2.new(ws, wo, 1, 0)
+		b.BackgroundTransparency = 1
+		b.Text, b.TextSize, b.TextColor3, b.Font = txt, 13, GOLD, FONT_B
+		b.AutoButtonColor = false
+		b.Parent = f
+		return b
+	end
+	local hideB = mk(0, 0, mobile and 1 or 0.55, 0, "Hide body")
+	track(hideB.MouseButton1Click:Connect(function() task.spawn(hideBody) end))
+	if not mobile then
+		local div = Instance.new("Frame")
+		div.Position, div.Size = UDim2.new(0.55, 0, 0.2, 0), UDim2.new(0, 1, 0.6, 0)
+		div.BackgroundColor3, div.BorderSizePixel = GOLD_DIM, 0
+		div.Parent = f
+		local keyB = mk(0.55, 1, 0.45, -1, "Key: none")
+		track(keyB.MouseButton1Click:Connect(function()
+			listening = true
+			keyB.Text = "Press a key..."
+		end))
+		track(UserInputService.InputBegan:Connect(function(input, gp)
+			if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+			if listening then
+				listening = false
+				if input.KeyCode ~= Enum.KeyCode.Escape then hideKey = input.KeyCode end
+				keyB.Text = hideKey and ("Key: " .. hideKey.Name) or "Key: none"
+				return
+			end
+			if gp or not hideKey or input.KeyCode ~= hideKey then return end
+			if UserInputService:GetFocusedTextBox() then return end
+			task.spawn(hideBody)
+		end))
+	end
+	MX.stop = function()
+		sel = {}
+		pcall(syncAttrs)
+	end
+end
+
 selectTab("Dashboard")
 
 -- minimize / close ---------------------------------------------------------------
@@ -2856,6 +3246,8 @@ getgenv().AetherStop = function()
 	pcall(EM.stop)
 	pcall(AF.stop)
 	pcall(AF2.stop)
+	pcall(MV.stop)
+	pcall(MX.stop)
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	conns = {}
 	if gui then gui:Destroy() end
