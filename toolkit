@@ -612,7 +612,7 @@ end))
 
 -- the four tabs from the reference layout (empty for now, except the welcome card)
 local dash = UI.AddTab("Dashboard")
-UI.AddTab("Main")
+local mainTab = UI.AddTab("Main")
 local combat = UI.AddTab("Combat")
 local move = UI.AddTab("Movement")
 local tele = UI.AddTab("Teleport")
@@ -3268,6 +3268,151 @@ do
 	end
 end
 
+-- BAN SYSTEM (Main tab) -----------------------------------------------------------
+-- Client-only "ban": the player is hidden on YOUR screen only. Nothing is sent to the server or to other players.
+--   * their character is moved out of the workspace locally
+--   * their row is hidden in the Roblox player list / menus (CoreGui)
+--   * a "[Server]: <player> got banned: <reason>" line is shown to you locally (not sent to public chat)
+local BAN = {}
+do
+	local CoreGui = game:GetService("CoreGui")
+	local StarterGui = game:GetService("StarterGui")
+	local TextChatService = game:GetService("TextChatService")
+	local RepStorage = game:GetService("ReplicatedStorage")
+
+	local store = RepStorage:FindFirstChild("AetherBanned") or Instance.new("Folder")
+	store.Name = "AetherBanned"
+	store.Parent = RepStorage
+
+	local banned = {}        -- userId -> { player, origParent, conn }
+	local hiddenGui = {}     -- gui -> true
+
+	local function notify(text)
+		pcall(function() StarterGui:SetCore("SendNotification", { Title = "Aetherfinix", Text = text, Duration = 4 }) end)
+	end
+
+	-- shown only on your own screen
+	local function localMessage(text)
+		local done = false
+		pcall(function()
+			local ch = TextChatService:FindFirstChild("TextChannels") and TextChatService.TextChannels:FindFirstChild("RBXGeneral")
+			if ch and TextChatService.ChatVersion == Enum.ChatVersion.TextChatService then
+				ch:DisplaySystemMessage(text)
+				done = true
+			end
+		end)
+		if not done then
+			pcall(function()
+				StarterGui:SetCore("ChatMakeSystemMessage", { Text = text, Color = Color3.fromRGB(255, 80, 80), Font = Enum.Font.GothamBold })
+			end)
+		end
+	end
+
+	local function hideCharacter(id)
+		local b = banned[id]
+		local ch = b and b.player.Character
+		if ch and ch.Parent ~= store then
+			b.origParent = ch.Parent
+			ch.Parent = store
+		end
+	end
+
+	local function sweep()
+		if next(banned) == nil then return end
+		for _, d in ipairs(CoreGui:GetDescendants()) do
+			if d:IsA("GuiObject") then
+				for id, b in pairs(banned) do
+					local pl = b.player
+					local hit = d.Name == ("p_" .. id) or d.Name:find(tostring(id), 1, true)
+					if not hit and (d:IsA("TextLabel") or d:IsA("TextButton")) then
+						local t = d.Text
+						hit = t == pl.Name or t == pl.DisplayName or t == ("@" .. pl.Name)
+					end
+					if hit then
+						if d.Visible then d.Visible = false end
+						hiddenGui[d] = true
+					end
+				end
+			end
+		end
+	end
+	local acc = 0
+	track(RunService.Heartbeat:Connect(function(dt)
+		acc += dt
+		if acc < 0.4 then return end
+		acc = 0
+		pcall(sweep)
+		for id in pairs(banned) do pcall(hideCharacter, id) end
+	end))
+
+	local function findPlayer(q)
+		q = q:lower():gsub("^%s+", ""):gsub("%s+$", "")
+		if q == "" then return nil end
+		local partial
+		for _, pl in ipairs(Players:GetPlayers()) do
+			if pl ~= me then
+				if pl.Name:lower() == q or pl.DisplayName:lower() == q then return pl end
+				if not partial and (pl.Name:lower():sub(1, #q) == q or pl.DisplayName:lower():sub(1, #q) == q) then partial = pl end
+			end
+		end
+		return partial
+	end
+
+	local function textRow(placeholder)
+		local r = row(mainTab, 36)
+		local tb = Instance.new("TextBox")
+		tb.Size, tb.Position = UDim2.new(1, -24, 1, 0), UDim2.new(0, 12, 0, 0)
+		tb.BackgroundTransparency = 1
+		tb.PlaceholderText, tb.PlaceholderColor3 = placeholder, SUBTEXT
+		tb.Text, tb.TextColor3, tb.TextSize, tb.Font = "", TEXT, 13, FONT
+		tb.TextXAlignment = Enum.TextXAlignment.Left
+		tb.ClearTextOnFocus = false
+		tb.Parent = r
+		return tb
+	end
+
+	UI.Section(mainTab, "Ban system")
+	local nameBox = textRow("Player name...")
+	local reasonBox = textRow("Reason...")
+	UI.Button(mainTab, "Ban", function()
+		local pl = findPlayer(nameBox.Text)
+		if not pl then notify("Player not found") return end
+		if banned[pl.UserId] then notify(pl.Name .. " is already banned on your screen") return end
+		local reason = reasonBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+		if reason == "" then reason = "No reason given" end
+		banned[pl.UserId] = { player = pl }
+		banned[pl.UserId].conn = pl.CharacterAdded:Connect(function()
+			task.defer(hideCharacter, pl.UserId)
+		end)
+		hideCharacter(pl.UserId)
+		pcall(sweep)
+		localMessage("[Server]: " .. pl.Name .. " got banned: " .. reason)
+		nameBox.Text, reasonBox.Text = "", ""
+	end)
+
+	-- a banned player who leaves is forgotten
+	track(Players.PlayerRemoving:Connect(function(pl)
+		local b = banned[pl.UserId]
+		if b then
+			if b.conn then b.conn:Disconnect() end
+			banned[pl.UserId] = nil
+		end
+	end))
+
+	BAN.stop = function()
+		for id, b in pairs(banned) do
+			if b.conn then b.conn:Disconnect() end
+			local ch = b.player.Character
+			if ch and ch.Parent == store and b.origParent then pcall(function() ch.Parent = b.origParent end) end
+		end
+		banned = {}
+		for d in pairs(hiddenGui) do
+			if d.Parent then pcall(function() d.Visible = true end) end
+		end
+		hiddenGui = {}
+	end
+end
+
 selectTab("Dashboard")
 
 -- minimize / close ---------------------------------------------------------------
@@ -3293,6 +3438,7 @@ getgenv().AetherStop = function()
 	pcall(AF2.stop)
 	pcall(MV.stop)
 	pcall(MX.stop)
+	pcall(BAN.stop)
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	conns = {}
 	if gui then gui:Destroy() end
