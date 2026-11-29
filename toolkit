@@ -2251,6 +2251,7 @@ do
 	local function tpTo(pos)
 		local r = hrp()
 		if not r then return end
+		getgenv().AetherTpAt = os.clock()   -- tells Anti fling's floor guard this move is intentional
 		r.CFrame = CFrame.new(pos)
 		r.AssemblyLinearVelocity = Vector3.zero
 		r.AssemblyAngularVelocity = Vector3.zero
@@ -2637,18 +2638,103 @@ local AF = {}
 do
 	local conn
 	local was = {}               -- part -> true if it was solid before
+	local solidUntil = 0
+	-- other players' parts go into a collision group that does not collide with the default group (you + the map),
+	-- so they cannot hit you even while your own parts are solid (ragdoll). Falls back silently if this fails.
+	local PhysicsService = game:GetService("PhysicsService")
+	local GROUP = "AetherOthers"
+	local groupOk = pcall(function()
+		pcall(function() PhysicsService:RegisterCollisionGroup(GROUP) end)
+		PhysicsService:CollisionGroupSetCollidable(GROUP, "Default", false)
+	end)
+	local moved = {}             -- part -> its original collision group
+	local function isolateOthers()
+		if not groupOk then return end
+		for _, pl in ipairs(Players:GetPlayers()) do
+			local ch = pl ~= me and pl.Character
+			if ch then
+				for _, d in ipairs(ch:GetDescendants()) do
+					if d:IsA("BasePart") and d.CollisionGroup ~= GROUP then
+						moved[d] = d.CollisionGroup
+						d.CollisionGroup = GROUP
+					end
+				end
+			end
+		end
+	end
 	local function restore()
 		for part in pairs(was) do
 			if part.Parent then pcall(function() part.CanCollide = true end) end
 		end
 		was = {}
 	end
+	-- floor guard (Heartbeat): remember the last spot you stood on; if you drop through the floor, put you back there
+	local hb
+	local lastSafe
+	local lastFix = 0
+	local function floorGuard()
+		local c = me.Character
+		local r = c and c:FindFirstChild("HumanoidRootPart")
+		local hum = c and c:FindFirstChildOfClass("Humanoid")
+		if not (r and hum) or hum.Health <= 0 then lastSafe = nil return end
+		local now = os.clock()
+		-- skip right after the toolkit's own teleports (Void, Safe zone...) and while desync is spoofing your position
+		if (getgenv().AetherTpAt and now - getgenv().AetherTpAt < 1.5) or getgenv().desync ~= nil or DS.isManual() then
+			lastSafe = nil
+			return
+		end
+		if hum.FloorMaterial ~= Enum.Material.Air then
+			lastSafe = r.CFrame
+			return
+		end
+		if not lastSafe or now - lastFix < 0.3 then return end
+		-- below the last safe spot, and a solid part is directly above you (the floor you went through)
+		if r.Position.Y < lastSafe.Position.Y - 4 then
+			local rp = RaycastParams.new()
+			rp.FilterType = Enum.RaycastFilterType.Exclude
+			rp.FilterDescendantsInstances = { c }
+			local hit = workspace:Raycast(r.Position, Vector3.new(0, lastSafe.Position.Y - r.Position.Y + 6, 0), rp)
+			if hit and hit.Instance.CanCollide then
+				lastFix = now
+				r.CFrame = lastSafe + Vector3.new(0, 3, 0)
+				r.AssemblyLinearVelocity = Vector3.zero
+				r.AssemblyAngularVelocity = Vector3.zero
+			end
+		end
+	end
+
 	local function set(v)
 		if v then
 			if conn then return end
+			hb = RunService.Heartbeat:Connect(function() pcall(floorGuard) end)
 			conn = RunService.Stepped:Connect(function()
 				local c = me.Character
 				if not c then return end
+				isolateOthers()
+				-- while ragdolled the humanoid stops holding you up, so your parts must be solid or you fall through the floor
+				local hum = c:FindFirstChildOfClass("Humanoid")
+				if hum then
+					local st = hum:GetState()
+					local rag = hum.PlatformStand or st == Enum.HumanoidStateType.Physics or st == Enum.HumanoidStateType.Ragdoll
+						or st == Enum.HumanoidStateType.FallingDown or st == Enum.HumanoidStateType.PlatformStanding
+					if not rag then
+						for k in pairs(c:GetAttributes()) do
+							if k:lower():find("ragdoll") then rag = true break end
+						end
+					end
+					if not rag then
+						for _, ch in ipairs(c:GetChildren()) do
+							if ch.Name:lower():find("ragdoll") then rag = true break end
+						end
+					end
+					if rag then solidUntil = os.clock() + 0.5 end
+				end
+				if os.clock() < solidUntil then
+					for part in pairs(was) do
+						if part.Parent then part.CanCollide = true end
+					end
+					return
+				end
 				for _, d in ipairs(c:GetDescendants()) do
 					if d:IsA("BasePart") and d.CanCollide then
 						was[d] = true
@@ -2658,7 +2744,13 @@ do
 			end)
 		else
 			if conn then conn:Disconnect() conn = nil end
+			if hb then hb:Disconnect() hb = nil end
+			lastSafe = nil
 			restore()
+			for part, g in pairs(moved) do
+				if part.Parent then pcall(function() part.CollisionGroup = g end) end
+			end
+			moved = {}
 		end
 	end
 	AF.stop = function() set(false) end
