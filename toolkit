@@ -3319,23 +3319,55 @@ do
 
 	-- the whole card / row a gui element belongs to: climb to the OUTERMOST ancestor that sits in a list or grid layout
 	-- and is still card-sized (not wider than half the screen), stopping at the scrolling list itself.
-	local function layouted(p)
-		return p:FindFirstChildOfClass("UIListLayout") or p:FindFirstChildOfClass("UIGridLayout")
-			or p:FindFirstChildOfClass("UITableLayout") or p:FindFirstChildOfClass("UIPageLayout")
+	-- is this single gui object clearly about the banned player (name, display name, handle, avatar picture, or id in its name)?
+	local function matchesPlayer(d, id, pl)
+		local sid = tostring(id)
+		if d.Name == ("p_" .. sid) or d.Name:find(sid, 1, true) then return true end
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local t = d.Text
+			if t == pl.Name or t == pl.DisplayName or t == ("@" .. pl.Name) then return true end
+		end
+		if d:IsA("ImageLabel") or d:IsA("ImageButton") then
+			local img = d.Image
+			if img:find("id=" .. sid, 1, true) or img:find("/" .. sid, 1, true) then return true end
+		end
+		return false
+	end
+	-- does this card / row still show that player? (the menu may reuse a card for someone else)
+	local function entryMatches(entry, id, pl)
+		if matchesPlayer(entry, id, pl) then return true end
+		for _, d in ipairs(entry:GetDescendants()) do
+			if d:IsA("GuiObject") and matchesPlayer(d, id, pl) then return true end
+		end
+		return false
+	end
+
+	-- The card: climb from the matched element and keep the OUTERMOST ancestor that has same-sized siblings
+	-- (the other cards / rows in the grid or list) and is still card-sized. Works with or without layout objects,
+	-- because the People page positions its cards itself.
+	local function similar(a, b)
+		local sa, sb = a.AbsoluteSize, b.AbsoluteSize
+		return sa.X > 0 and sa.Y > 0 and math.abs(sa.X - sb.X) <= sa.X * 0.35 and math.abs(sa.Y - sb.Y) <= sa.Y * 0.35
+	end
+	local function hasTwin(cur)
+		local parent = cur.Parent
+		if not parent then return false end
+		for _, sib in ipairs(parent:GetChildren()) do
+			if sib ~= cur and sib:IsA("GuiObject") and similar(cur, sib) then return true end
+		end
+		return false
 	end
 	local function rowOf(d)
 		local cam = workspace.CurrentCamera
 		local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
 		local cur, best = d, d
 		for _ = 1, 16 do
-			local parent = cur.Parent
-			if not parent or parent == CoreGui then break end
-			if layouted(parent) then
-				local sz = cur.AbsoluteSize
-				if sz.X > 0 and sz.X <= vp.X * 0.5 and sz.Y <= vp.Y * 0.6 then best = cur end
-				if parent:IsA("ScrollingFrame") then break end
-			end
-			cur = parent
+			if not cur or cur == CoreGui or not cur:IsA("GuiObject") then break end
+			local sz = cur.AbsoluteSize
+			if sz.X > vp.X * 0.5 or sz.Y > vp.Y * 0.8 then break end
+			if hasTwin(cur) then best = cur end
+			if cur.Parent and cur.Parent:IsA("ScrollingFrame") then break end
+			cur = cur.Parent
 		end
 		return best
 	end
@@ -3343,22 +3375,12 @@ do
 		if d.Visible then d.Visible = false end
 		hiddenGui[d] = id
 	end
-	-- hide the whole entry (frame, avatar and name) of a banned player, so the list closes up as if they never joined
+	-- hide the whole entry of a banned player, so the list closes up as if they never joined
 	local function checkGui(d)
 		if not d:IsA("GuiObject") or hiddenGui[d] then return end
 		for id, b in pairs(banned) do
-			local pl = b.player
-			local sid = tostring(id)
-			local hit = d.Name == ("p_" .. sid) or d.Name:find(sid, 1, true)
-			if not hit and (d:IsA("TextLabel") or d:IsA("TextButton")) then
-				local t = d.Text
-				hit = t == pl.Name or t == pl.DisplayName or t == ("@" .. pl.Name)
-			end
-			if not hit and (d:IsA("ImageLabel") or d:IsA("ImageButton")) then
-				hit = d.Image:find("id=" .. sid, 1, true) or d.Image:find("/" .. sid, 1, true)
-			end
-			if hit then
-				hideGui(d.Name == ("p_" .. sid) and d or rowOf(d), id)
+			if matchesPlayer(d, id, b.player) then
+				hideGui(d.Name == ("p_" .. tostring(id)) and d or rowOf(d), id)
 				return
 			end
 		end
@@ -3366,9 +3388,16 @@ do
 	local function sweep()
 		if next(banned) == nil then return end
 		for _, d in ipairs(CoreGui:GetDescendants()) do checkGui(d) end
-		-- keep rows hidden if the game shows them again
-		for d in pairs(hiddenGui) do
-			if d.Parent and d.Visible then d.Visible = false end
+		for d, id in pairs(hiddenGui) do
+			local b = banned[id]
+			if not d.Parent or not b then
+				hiddenGui[d] = nil
+			elseif entryMatches(d, id, b.player) then
+				if d.Visible then d.Visible = false end      -- keep it hidden if the game shows it again
+			else
+				d.Visible = true                              -- the card now shows someone else
+				hiddenGui[d] = nil
+			end
 		end
 	end
 	track(CoreGui.DescendantAdded:Connect(function(d)
