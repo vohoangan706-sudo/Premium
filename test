@@ -1,424 +1,454 @@
---[[
-  VOID KILL panel  -  one button: "Suiryu void"
-  Tap players in the list to select them ("Selected: N", saved in getgenv().SelectedPlayers as [UserId] = true).
-  Press "Suiryu void" and it runs the Twin Fangs void ONCE on the selected players:
-    antivoid turns on  >  press 2 until Twin Fangs starts (needs your ult + the Purple character)  >
-    glue (your own HumanoidRootPart orbit-sweeps GLUE_GAP studs around each target, super fast, every
-    Heartbeat, re-aimed at their LIVE position every frame so it keeps up even while they run - no
-    PhysicsRepRootPart trick) to each selected player, 0.3s each (tween then orbit), ending early if their hit
-    animation plays, hard limit 2s total from the start of Twin Fangs  >  tween (noclip) to -1000y onto a custom platform, 3s.
-  Press it again for another run. The x closes the panel and turns antivoid off.
-]]
+if getgenv().AetherGlueStop then pcall(getgenv().AetherGlueStop) end
 
-if getgenv().SuiryuVoidStop then pcall(getgenv().SuiryuVoidStop) end
+local Players          = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local RunService       = game:GetService("RunService")
+local me               = Players.LocalPlayer
 
-local Players       = game:GetService("Players")
-local TweenService  = game:GetService("TweenService")
-local RunService = game:GetService("RunService")
-local HttpService = game:GetService("HttpService")
-local VIM        = game:GetService("VirtualInputManager")
-local me         = Players.LocalPlayer
-
-getgenv().SelectedPlayers = getgenv().SelectedPlayers or {}
-local Selected = getgenv().SelectedPlayers
-
-local function root(c) return c and c:FindFirstChild("HumanoidRootPart") end
-local function hum(c)  return c and c:FindFirstChildOfClass("Humanoid") end
-
-local function zero(p)
-	p.AssemblyLinearVelocity, p.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
-end
-
-local function setRep(p, v)
-	if sethiddenproperty and p and p.Parent then pcall(sethiddenproperty, p, "PhysicsRepRootPart", v) end
-end
-
-------------------------------------------------------------------
--- antivoid (turns on when the function starts)
-------------------------------------------------------------------
-local voidOn = false
-local voidPart, voidFollowConn, voidHealthConn, voidCharConn, voidFallenConn
-local voidHealth = 100
-
-local function hookVoid(char)
-	if not char then return end
-	local h = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 3)
-	local r = char:FindFirstChild("HumanoidRootPart") or char:WaitForChild("HumanoidRootPart", 3)
-	if not h or not r or not voidOn then return end
-
-	voidHealth = h.Health
-	if voidHealthConn then voidHealthConn:Disconnect() voidHealthConn = nil end
-	if voidFollowConn then voidFollowConn:Disconnect() voidFollowConn = nil end
-
-	voidFollowConn = RunService.RenderStepped:Connect(function()
-		local rr = char:FindFirstChild("HumanoidRootPart")
-		if rr and voidPart then
-			voidHealth = h.Health
-			voidPart.CFrame = CFrame.new(rr.Position.X, -10008, rr.Position.Z)
-		end
-	end)
-
-	voidHealthConn = h.HealthChanged:Connect(function(hp)
-		local rr = char:FindFirstChild("HumanoidRootPart")
-		if hp <= 0 and rr and rr.CFrame.Y <= 0 then h.Health = voidHealth end
-	end)
-end
-
-local function setAntivoid(on)
-	if on == voidOn then return end
-	voidOn = on
-
-	if on then
-		workspace.FallenPartsDestroyHeight = (0/0)
-		voidFallenConn = workspace:GetPropertyChangedSignal("FallenPartsDestroyHeight"):Connect(function()
-			local v = workspace.FallenPartsDestroyHeight
-			if voidOn and v == v then workspace.FallenPartsDestroyHeight = (0/0) end
-		end)
-
-		voidPart = Instance.new("Part")
-		voidPart.Name = HttpService:GenerateGUID()
-		voidPart.CFrame = CFrame.new(0, -10008, 0)
-		voidPart.Anchored = true
-		voidPart.Size = Vector3.new(2048, 10, 2048)
-		voidPart.Transparency = 0.5
-		voidPart.CanCollide = true
-		voidPart.Parent = workspace
-
-		task.spawn(hookVoid, me.Character)
-		voidCharConn = me.CharacterAdded:Connect(function(char)
-			task.wait(0.1)
-			hookVoid(char)
-		end)
-	else
-		if voidFallenConn then voidFallenConn:Disconnect() voidFallenConn = nil end
-		if voidCharConn then voidCharConn:Disconnect() voidCharConn = nil end
-		if voidHealthConn then voidHealthConn:Disconnect() voidHealthConn = nil end
-		if voidFollowConn then voidFollowConn:Disconnect() voidFollowConn = nil end
-		pcall(function() if voidPart then voidPart:Destroy() end end)
-		voidPart = nil
-		pcall(function() workspace.FallenPartsDestroyHeight = -500 end)
-	end
-end
-
-------------------------------------------------------------------
--- Suiryu void = Twin Fangs void, once
-------------------------------------------------------------------
-local VOID_Y = -1000
-local GLUE_GAP = 3                          -- orbit radius (studs) around the target
-local PER_TARGET = 0.3                      -- window per target: tween first, orbit sweep for the rest
-local DROP_TIME = 0.05                     -- tween time down to VOID_Y (super fast)
-local TWEEN_TIME = 0.15                     -- tween time per target
-local ORBIT_SPEED = 30                      -- radians/second - how fast you sweep around them
-local platform
-local function ensurePlatform()
-	if platform and platform.Parent then return end
-	local p = Instance.new("Part")
-	p.Name = "SuiryuVoidPlatform"
-	p.Size = Vector3.new(2048, 10, 2048)
-	p.Position = Vector3.new(0, VOID_Y - 5, 0)
-	p.Anchored = true
-	p.CanCollide = true
-	p.Material = Enum.Material.Glass
-	p.Color = Color3.fromRGB(210, 235, 255)
-	p.Transparency = 0.55
-	p.Parent = workspace
-	platform = p
-end
-
-local busy = false
-local setStatus = function() end
-
-local function suiryuVoid()
-	if busy then return end
-	busy = true
-	setAntivoid(true)                      -- auto antivoid when the function starts
-	ensurePlatform()
-
-	local ok, err = pcall(function()
-		local char = me.Character
-		local h, r = hum(char), root(char)
-		if not h or not r then setStatus("No character") return end
-
-		-- press 2 until the Twin Fangs animation plays (max 8s)
-		setStatus("Pressing 2 ...")
-		local track
-		local conn = h.AnimationPlayed:Connect(function(t)
-			if t.Animation.AnimationId:match("18896229321") then track = t end
-		end)
-		local giveUp = tick() + 8
-		while not track and tick() < giveUp do
-			VIM:SendKeyEvent(true, Enum.KeyCode.Two, false, game)
-			task.wait(0.05)
-			VIM:SendKeyEvent(false, Enum.KeyCode.Two, false, game)
-			task.wait(0.2)
-		end
-		conn:Disconnect()
-		if not track then setStatus("Twin Fangs did not start (ult ready? Purple?)") return end
-
-		local startedAt = tick()
-		local hardEnd = startedAt + 2
-
-		-- selected players, shuffled
-		local queue = {}
-		for _, p in ipairs(Players:GetPlayers()) do
-			if p ~= me and Selected[p.UserId] and root(p.Character) and hum(p.Character) then table.insert(queue, p) end
-		end
-		for i = #queue, 2, -1 do
-			local j = math.random(i)
-			queue[i], queue[j] = queue[j], queue[i]
-		end
-		setStatus("Twin Fangs: " .. #queue .. " target(s)")
-
-		local beat
-		local function stopOrbit()
-			if beat then beat:Disconnect() beat = nil end
-		end
-
-		for i, target in ipairs(queue) do
-			if tick() >= hardEnd or not track.IsPlaying or track.TimePosition >= 70 / 30 then break end
-			local tRoot, tHum = root(target.Character), hum(target.Character)
-			r = root(me.Character)
-			if tRoot and tHum and r then
-				local per = math.min(PER_TARGET, hardEnd - tick())
-
-				stopOrbit()
-				local t0 = tick()   -- the 0.3s window covers tween + orbit
-				-- 1) fastest tween onto the target
-				pcall(function()
-					local goal = tRoot.CFrame * CFrame.new(0, 0, GLUE_GAP)
-					local tw = TweenService:Create(r, TweenInfo.new(TWEEN_TIME, Enum.EasingStyle.Linear), {CFrame = goal})
-					tw:Play()
-					local tt = tick()
-					while tw.PlaybackState == Enum.PlaybackState.Playing and tick() - tt < TWEEN_TIME + 0.03 do RunService.Heartbeat:Wait() end
-					tw:Cancel()
-				end)
-				-- 2) orbit sweep for the rest of the window
-				local angle = 0
-				local lastT = tick()
-				beat = RunService.Heartbeat:Connect(function()
-					local now = tick()
-					local dt = now - lastT
-					lastT = now
-					angle += ORBIT_SPEED * dt
-
-					local rr = root(me.Character)
-					if not rr or not tRoot.Parent then return end
-					local center = tRoot.Position           -- their LIVE position: keeps up even while they run
-					local offset = Vector3.new(math.cos(angle), 0, math.sin(angle)) * GLUE_GAP
-					local pos = center + offset
-					rr.CFrame = CFrame.new(pos, center)      -- also faces the target while sweeping around them
-					zero(rr)
-				end)
-
-				local hit = false
-				local c2 = tHum.AnimationPlayed:Connect(function(t)
-					local id = t.Animation.AnimationId
-					if id:match("18896222853") or id:match("137434257516014") then hit = true end
-				end)
-				while not hit and tick() - t0 < per and tick() < hardEnd do RunService.Heartbeat:Wait() end
-				c2:Disconnect()
-			end
-		end
-		stopOrbit()
-
-		-- let the 2s limit pass
-		while tick() < hardEnd and track.IsPlaying do task.wait() end
-
-		-- then tween super fast down to -1000y (noclip) onto our own platform, stay 3s
-		setStatus("Tweening to " .. VOID_Y .. "y")
-		ensurePlatform()
-		local noclip = RunService.Stepped:Connect(function()
-			local c = me.Character
-			if not c then return end
-			for _, d in ipairs(c:GetDescendants()) do
-				if d:IsA("BasePart") then d.CanCollide = false end
-			end
-		end)
-		local rr = root(me.Character)
-		if rr then
-			pcall(function()
-				local tw = TweenService:Create(rr, TweenInfo.new(DROP_TIME, Enum.EasingStyle.Linear), {CFrame = CFrame.new(rr.Position.X, VOID_Y + 3, rr.Position.Z)})
-				tw:Play()
-				local tt = tick()
-				while tw.PlaybackState == Enum.PlaybackState.Playing and tick() - tt < DROP_TIME + 0.1 do RunService.Heartbeat:Wait() end
-				tw:Cancel()
-			end)
-			rr = root(me.Character)
-			if rr then zero(rr) end
-		end
-		noclip:Disconnect()
-		task.wait(3)
-		setStatus("Done")
-	end)
-
-	if not ok then setStatus("Error: " .. tostring(err)) end
-	busy = false
-end
-
-------------------------------------------------------------------
--- panel (black + gold)
-------------------------------------------------------------------
-local BG       = Color3.fromRGB(12, 12, 12)
+-- theme (Aetherfinix black & gold) -----------------------------------------
+local BG       = Color3.fromRGB(10, 10, 10)
+local ROW      = Color3.fromRGB(24, 20, 8)
+local FILL     = Color3.fromRGB(62, 48, 8)
 local GOLD     = Color3.fromRGB(235, 190, 30)
 local GOLD_DIM = Color3.fromRGB(190, 150, 35)
-local FILL     = Color3.fromRGB(62, 48, 8)
-local FILL_ON  = Color3.fromRGB(235, 190, 30)
-local ROW      = Color3.fromRGB(24, 20, 8)
-local FONT     = Enum.Font.Code
+local TEXT     = Color3.fromRGB(240, 232, 205)
+local SUBTEXT  = Color3.fromRGB(150, 135, 90)
+local FONT     = Enum.Font.GothamMedium
+local FONT_B   = Enum.Font.GothamBold
 
+local W, H, TOP = 310, 270, 44
+local conns = {}
+local function track(c) conns[#conns + 1] = c return c end
+
+local function round(o, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = o
+	return c
+end
+local function stroke(o, color, th, tr)
+	local s = Instance.new("UIStroke")
+	s.Color, s.Thickness, s.Transparency = color, th or 1, tr or 0
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = o
+	return s
+end
+local function label(parent, text, size, color, font, xa)
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Text, l.TextSize, l.TextColor3, l.Font = text, size, color or TEXT, font or FONT
+	l.TextXAlignment = xa or Enum.TextXAlignment.Left
+	l.Parent = parent
+	return l
+end
+
+-- gui -----------------------------------------------------------------------
 local gui = Instance.new("ScreenGui")
-gui.Name = "SuiryuVoidUI"
-gui.ResetOnSpawn = false
-gui.DisplayOrder = 999
-if not pcall(function() gui.Parent = game.CoreGui end) or not gui.Parent then
+gui.Name, gui.ResetOnSpawn, gui.IgnoreGuiInset = "AetherfinixBodyGlue", false, true
+if not pcall(function() gui.Parent = game:GetService("CoreGui") end) or not gui.Parent then
 	gui.Parent = me:WaitForChild("PlayerGui")
 end
 
-local function round(obj, r) Instance.new("UICorner", obj).CornerRadius = UDim.new(0, r) end
-
 local main = Instance.new("Frame")
-main.Size = UDim2.new(0, 235, 0, 330)
-main.Position = UDim2.new(0, 12, 0.5, -165)
+main.Size = UDim2.new(0, W, 0, H)
+main.Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2)
 main.BackgroundColor3 = BG
 main.BorderSizePixel = 0
-main.Active = true
-main.Draggable = true
+main.ClipsDescendants = true
 main.Parent = gui
-round(main, 8)
-local stroke = Instance.new("UIStroke")
-stroke.Color, stroke.Thickness, stroke.Parent = GOLD, 2, main
+round(main, 12)
+stroke(main, GOLD_DIM, 1, 0.35)
 
-local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, -52, 0, 24)
-title.Position = UDim2.new(0, 10, 0, 8)
-title.BackgroundTransparency = 1
-title.Font, title.TextSize, title.TextColor3 = FONT, 19, GOLD
-title.TextXAlignment = Enum.TextXAlignment.Left
-title.Text = "Void kill"
-title.Parent = main
+-- title bar (drag handle) ---------------------------------------------------
+local bar = Instance.new("Frame")
+bar.Size = UDim2.new(1, 0, 0, TOP)
+bar.BackgroundTransparency = 1
+bar.Parent = main
 
-local closeBtn = Instance.new("TextButton")
-closeBtn.Size = UDim2.new(0, 28, 0, 24)
-closeBtn.Position = UDim2.new(1, -36, 0, 8)
-closeBtn.BackgroundColor3 = FILL
-closeBtn.BorderSizePixel = 0
-closeBtn.Font, closeBtn.TextSize, closeBtn.TextColor3, closeBtn.Text = FONT, 16, GOLD, "x"
-closeBtn.Parent = main
-round(closeBtn, 6)
+local logo = Instance.new("TextLabel")
+logo.Size, logo.Position = UDim2.new(0, 24, 0, 24), UDim2.new(0, 14, 0, 10)
+logo.BackgroundColor3 = GOLD
+logo.Text, logo.TextSize, logo.TextColor3, logo.Font = "A", 15, BG, FONT_B
+logo.Parent = bar
+round(logo, 6)
 
-local selectedLabel = Instance.new("TextLabel")
-selectedLabel.Size = UDim2.new(1, -20, 0, 16)
-selectedLabel.Position = UDim2.new(0, 10, 0, 37)
-selectedLabel.BackgroundTransparency = 1
-selectedLabel.Font, selectedLabel.TextSize, selectedLabel.TextColor3 = FONT, 13, GOLD_DIM
-selectedLabel.TextXAlignment = Enum.TextXAlignment.Left
-selectedLabel.Text = "Selected: 0"
-selectedLabel.Parent = main
+local title = label(bar, "Body Glue - Aetherfinix", 14, TEXT, FONT_B)
+title.Size, title.Position = UDim2.new(1, -110, 0, 18), UDim2.new(0, 46, 0, 6)
+local sub = label(bar, "v1.0", 10, SUBTEXT)
+sub.Size, sub.Position = UDim2.new(1, -110, 0, 12), UDim2.new(0, 46, 0, 24)
 
-local list = Instance.new("ScrollingFrame")
-list.Size = UDim2.new(1, -20, 0, 190)
-list.Position = UDim2.new(0, 10, 0, 58)
-list.BackgroundColor3 = ROW
-list.BorderSizePixel = 0
-list.ScrollBarThickness = 3
-list.ScrollBarImageColor3 = GOLD_DIM
-list.CanvasSize = UDim2.new(0, 0, 0, 0)
-list.AutomaticCanvasSize = Enum.AutomaticSize.Y
-list.Parent = main
-round(list, 6)
-local layout = Instance.new("UIListLayout")
-layout.SortOrder = Enum.SortOrder.LayoutOrder
-layout.Padding = UDim.new(0, 2)
-layout.Parent = list
-
-local voidBtn = Instance.new("TextButton")
-voidBtn.Size = UDim2.new(1, -20, 0, 32)
-voidBtn.Position = UDim2.new(0, 10, 0, 256)
-voidBtn.BackgroundColor3 = FILL
-voidBtn.BorderSizePixel = 0
-voidBtn.Font, voidBtn.TextSize, voidBtn.TextColor3, voidBtn.Text = FONT, 14, GOLD, "Suiryu void"
-voidBtn.Parent = main
-round(voidBtn, 6)
-
-local status = Instance.new("TextLabel")
-status.Size = UDim2.new(1, -20, 0, 34)
-status.Position = UDim2.new(0, 10, 0, 292)
-status.BackgroundTransparency = 1
-status.Font, status.TextSize, status.TextColor3 = FONT, 11, GOLD_DIM
-status.TextWrapped = true
-status.TextXAlignment, status.TextYAlignment = Enum.TextXAlignment.Left, Enum.TextYAlignment.Top
-status.Text = "Select players, then press Suiryu void"
-status.Parent = main
-
-setStatus = function(t) status.Text = t end
-
-local rows = {}   -- [UserId] = button
-
-local function countSelected()
-	local n = 0
-	for uid in pairs(Selected) do
-		if Players:GetPlayerByUserId(uid) then n += 1 end
-	end
-	selectedLabel.Text = "Selected: " .. n
-end
-
-local function paintRow(btn, on)
-	btn.BackgroundColor3 = on and FILL_ON or ROW
-	btn.TextColor3 = on and BG or GOLD
-end
-
-local function addRow(p)
-	if p == me or rows[p.UserId] then return end
+local function barButton(text, xOff)
 	local b = Instance.new("TextButton")
-	b.Size = UDim2.new(1, -4, 0, 32)
-	b.BackgroundColor3 = ROW
-	b.BorderSizePixel = 0
-	b.Font, b.TextSize, b.TextColor3 = FONT, 14, GOLD
-	b.Text = p.Name
-	b.LayoutOrder = #rows + 1
-	b.Parent = list
-	paintRow(b, Selected[p.UserId])
+	b.Size, b.Position = UDim2.new(0, 24, 0, 24), UDim2.new(1, xOff, 0, 10)
+	b.BackgroundTransparency = 1
+	b.Text, b.TextSize, b.TextColor3, b.Font = text, 16, GOLD_DIM, FONT_B
+	b.AutoButtonColor = false
+	b.Parent = bar
+	return b
+end
+local closeBtn = barButton("x", -34)
+local minBtn   = barButton("-", -62)
 
-	b.MouseButton1Click:Connect(function()
-		if Selected[p.UserId] then Selected[p.UserId] = nil else Selected[p.UserId] = true end
-		paintRow(b, Selected[p.UserId])
-		countSelected()
-	end)
-	rows[p.UserId] = b
+local div = Instance.new("Frame")
+div.Size, div.Position = UDim2.new(1, 0, 0, 1), UDim2.new(0, 0, 0, TOP)
+div.BackgroundColor3, div.BackgroundTransparency, div.BorderSizePixel = GOLD_DIM, 0.75, 0
+div.Parent = main
+
+-- drag (mouse + touch) from title bar
+do
+	local dragging, startPos, startInput
+	track(bar.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging, startInput, startPos = true, i.Position, main.Position
+		end
+	end))
+	track(UserInputService.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - startInput
+			main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end))
+	track(UserInputService.InputEnded:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end))
 end
 
-for _, p in ipairs(Players:GetPlayers()) do addRow(p) end
-countSelected()
+-- scrolling page ------------------------------------------------------------
+local page = Instance.new("ScrollingFrame")
+page.Size, page.Position = UDim2.new(1, -20, 1, -TOP - 14), UDim2.new(0, 10, 0, TOP + 8)
+page.BackgroundTransparency, page.BorderSizePixel = 1, 0
+page.ScrollBarThickness, page.ScrollBarImageColor3 = 3, GOLD_DIM
+page.CanvasSize, page.AutomaticCanvasSize = UDim2.new(), Enum.AutomaticSize.Y
+page.Parent = main
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 6)
+listLayout.Parent = page
 
-local addConn = Players.PlayerAdded:Connect(addRow)
-local remConn = Players.PlayerRemoving:Connect(function(p)
-	local b = rows[p.UserId]
-	if b then b:Destroy() rows[p.UserId] = nil end
-	Selected[p.UserId] = nil
-	task.defer(countSelected)
+-- Aetherfinix UI kit --------------------------------------------------------
+local UI = {}
+
+local function row(parent, h)
+	local f = Instance.new("Frame")
+	f.Size = UDim2.new(1, -6, 0, h or 40)
+	f.BackgroundColor3, f.BorderSizePixel = ROW, 0
+	f.ClipsDescendants = true
+	f.Parent = parent
+	round(f, 8)
+	stroke(f, GOLD_DIM, 1, 0.8)
+	return f
+end
+
+function UI.Section(parent, text)
+	local f = Instance.new("Frame")
+	f.Size = UDim2.new(1, -6, 0, 26)
+	f.BackgroundColor3, f.BorderSizePixel = FILL, 0
+	f.Parent = parent
+	round(f, 8)
+	local accent = Instance.new("Frame")
+	accent.Size, accent.Position = UDim2.new(0, 3, 1, -12), UDim2.new(0, 8, 0, 6)
+	accent.BackgroundColor3, accent.BorderSizePixel = GOLD, 0
+	accent.Parent = f
+	round(accent, 2)
+	local l = label(f, string.upper(text), 11, GOLD, FONT_B)
+	l.Size, l.Position = UDim2.new(1, -30, 1, 0), UDim2.new(0, 20, 0, 0)
+	return f
+end
+
+function UI.Toggle(parent, text, default, callback)
+	local f = row(parent, 36)
+	local l = label(f, text, 13, TEXT)
+	l.Size, l.Position = UDim2.new(1, -70, 1, 0), UDim2.new(0, 12, 0, 0)
+	local sw = Instance.new("TextButton")
+	sw.Size, sw.Position = UDim2.new(0, 38, 0, 20), UDim2.new(1, -50, 0.5, -10)
+	sw.BackgroundColor3, sw.BorderSizePixel, sw.Text, sw.AutoButtonColor = FILL, 0, "", false
+	sw.Parent = f
+	round(sw, 10)
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.new(0, 14, 0, 14)
+	knob.BorderSizePixel = 0
+	knob.Parent = sw
+	round(knob, 7)
+	local state = default and true or false
+	local function paint(anim)
+		local goal = {
+			Position = state and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7),
+		}
+		knob.BackgroundColor3 = state and BG or GOLD_DIM
+		sw.BackgroundColor3 = state and GOLD or FILL
+		if anim then TweenService:Create(knob, TweenInfo.new(0.15), goal):Play() else knob.Position = goal.Position end
+	end
+	paint(false)
+	track(sw.MouseButton1Click:Connect(function()
+		state = not state
+		paint(true)
+		if callback then task.spawn(callback, state) end
+	end))
+	return { Get = function() return state end }
+end
+
+function UI.Dropdown(parent, text, options, default, callback)
+	local HEAD, ITEM = 36, 26
+	local f = row(parent, HEAD)
+	local l = label(f, text, 13, TEXT)
+	l.Size, l.Position = UDim2.new(0.5, -12, 0, HEAD), UDim2.new(0, 12, 0, 0)
+	local head = Instance.new("TextButton")
+	head.Size, head.Position = UDim2.new(0.5, -12, 0, 24), UDim2.new(0.5, 0, 0, 6)
+	head.BackgroundColor3, head.BorderSizePixel = FILL, 0
+	head.TextSize, head.TextColor3, head.Font, head.AutoButtonColor = 12, GOLD, FONT_B, false
+	head.TextTruncate = Enum.TextTruncate.AtEnd
+	head.Parent = f
+	round(head, 6)
+	local headStroke = stroke(head, GOLD, 1, 1)
+	local selected = default or options[1]
+	local open = false
+	local function setText() head.Text = tostring(selected) .. (open and "  ^" or "  v") end
+	setText()
+	local list = Instance.new("Frame")
+	list.Size, list.Position = UDim2.new(1, -24, 0, #options * ITEM), UDim2.new(0, 12, 0, HEAD + 2)
+	list.BackgroundTransparency = 1
+	list.Parent = f
+	local ll = Instance.new("UIListLayout")
+	ll.Parent = list
+
+	local SLIDE = TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+	local FADE  = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	local items = {}
+
+	local function paintSelected()
+		for opt, o in pairs(items) do
+			o.TextColor3 = (opt == selected) and GOLD or TEXT
+			o.Font = (opt == selected) and FONT_B or FONT
+		end
+	end
+
+	local function setOpen(state)
+		open = state
+		setText()
+		TweenService:Create(f, SLIDE, { Size = UDim2.new(1, -6, 0, open and (HEAD + 4 + #options * ITEM) or HEAD) }):Play()
+		TweenService:Create(headStroke, FADE, { Transparency = open and 0.2 or 1 }):Play()
+		for i, opt in ipairs(options) do
+			local o = items[opt]
+			if open then
+				o.TextTransparency = 1
+				task.delay((i - 1) * 0.04, function()
+					if open and o.Parent then TweenService:Create(o, FADE, { TextTransparency = 0 }):Play() end
+				end)
+			else
+				TweenService:Create(o, FADE, { TextTransparency = 1 }):Play()
+			end
+		end
+	end
+
+	local function build()
+		list.Size = UDim2.new(1, -24, 0, #options * ITEM)
+		for _, opt in ipairs(options) do
+			local o = Instance.new("TextButton")
+			o.Size = UDim2.new(1, 0, 0, ITEM)
+			o.BackgroundColor3, o.BackgroundTransparency, o.BorderSizePixel = FILL, 1, 0
+			o.Text, o.TextSize, o.TextColor3, o.Font = tostring(opt), 12, TEXT, FONT
+			o.TextXAlignment = Enum.TextXAlignment.Left
+			o.TextTransparency = 1
+			o.AutoButtonColor = false
+			o.Parent = list
+			round(o, 6)
+			local pad = Instance.new("UIPadding")
+			pad.PaddingLeft = UDim.new(0, 8)
+			pad.Parent = o
+			items[opt] = o
+			track(o.MouseEnter:Connect(function() TweenService:Create(o, FADE, { BackgroundTransparency = 0.45 }):Play() end))
+			track(o.MouseLeave:Connect(function() TweenService:Create(o, FADE, { BackgroundTransparency = 1 }):Play() end))
+			track(o.MouseButton1Click:Connect(function()
+				selected = opt
+				paintSelected()
+				setOpen(false)
+				if callback then task.spawn(callback, opt) end
+			end))
+		end
+	end
+	build()
+	paintSelected()
+	track(head.MouseButton1Click:Connect(function() setOpen(not open) end))
+	return {
+		Get = function() return selected end,
+		Refresh = function(newOptions, keep)
+			for _, c in ipairs(list:GetChildren()) do
+				if c:IsA("TextButton") then c:Destroy() end
+			end
+			items, options, open = {}, newOptions, false
+			selected = keep or newOptions[1]
+			f.Size = UDim2.new(1, -6, 0, HEAD)
+			headStroke.Transparency = 1
+			setText()
+			build()
+			paintSelected()
+		end,
+	}
+end
+
+-- BODY PART GLUE LOGIC ------------------------------------------------------
+local PARTS = {
+	"Head",
+	"HumanoidRootPart",
+	"Torso",
+	"UpperTorso",
+	"LowerTorso",
+	"Left Arm",
+	"Right Arm",
+	"Left Leg",
+	"Right Leg",
+	"LeftUpperArm",
+	"RightUpperArm",
+	"LeftLowerArm",
+	"RightLowerArm",
+	"LeftHand",
+	"RightHand",
+	"LeftUpperLeg",
+	"RightUpperLeg",
+	"LeftLowerLeg",
+	"RightLowerLeg",
+	"LeftFoot",
+	"RightFoot",
+}
+
+local chosenPart = "Right Arm"
+local chosenTarget = "Nearest"
+local active = false
+local glueConn
+local prevCollide
+
+local function getTargetRoot()
+	local myRoot = me.Character and me.Character:FindFirstChild("HumanoidRootPart")
+	if not myRoot then return nil end
+
+	if chosenTarget == "Weakest Dummy" then
+		local live = workspace:FindFirstChild("Live")
+		local dummy = live and live:FindFirstChild("Weakest Dummy")
+		local r = dummy and dummy:FindFirstChild("HumanoidRootPart")
+		local h = dummy and dummy:FindFirstChildOfClass("Humanoid")
+		if r and (not h or h.Health > 0) then return r end
+		return nil
+	end
+
+	if chosenTarget ~= "Nearest" then
+		local plr = Players:FindFirstChild(chosenTarget)
+		local r = plr and plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+		local h = plr and plr.Character and plr.Character:FindFirstChildOfClass("Humanoid")
+		if r and (not h or h.Health > 0) then return r end
+		return nil
+	end
+
+	local best, bestDist = nil, math.huge
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= me and plr.Character then
+			local r = plr.Character:FindFirstChild("HumanoidRootPart")
+			local h = plr.Character:FindFirstChildOfClass("Humanoid")
+			if r and (not h or h.Health > 0) then
+				local d = (r.Position - myRoot.Position).Magnitude
+				if d < bestDist then
+					bestDist, best = d, r
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function restorePart()
+	local part = me.Character and me.Character:FindFirstChild(chosenPart)
+	if part and part:IsA("BasePart") and prevCollide ~= nil then
+		pcall(function() part.CanCollide = prevCollide end)
+	end
+	prevCollide = nil
+end
+
+local function setGlue(on)
+	active = on
+	if glueConn then
+		glueConn:Disconnect()
+		glueConn = nil
+	end
+	if not on then
+		restorePart()
+		return
+	end
+
+	local part = me.Character and me.Character:FindFirstChild(chosenPart)
+	if part and part:IsA("BasePart") then
+		prevCollide = part.CanCollide
+		part.CanCollide = false
+	end
+
+	glueConn = track(RunService.RenderStepped:Connect(function()
+		if not active then return end
+		local p = me.Character and me.Character:FindFirstChild(chosenPart)
+		local targetRoot = getTargetRoot()
+		if p and p:IsA("BasePart") and targetRoot then
+			p.CFrame = targetRoot.CFrame * CFrame.new(0, 0, 3)
+		end
+	end))
+end
+
+local function targetOptions()
+	local list = { "Nearest" }
+	local live = workspace:FindFirstChild("Live")
+	if live and live:FindFirstChild("Weakest Dummy") then
+		list[#list + 1] = "Weakest Dummy"
+	end
+	local names = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= me then names[#names + 1] = plr.Name end
+	end
+	table.sort(names)
+	for _, n in ipairs(names) do list[#list + 1] = n end
+	return list
+end
+
+UI.Section(page, "Body part glue")
+local targetDD = UI.Dropdown(page, "Target", targetOptions(), "Nearest", function(v)
+	chosenTarget = v
 end)
-
-voidBtn.MouseButton1Click:Connect(function()
-	if busy then return end
-	task.spawn(suiryuVoid)
-end)
-
-task.spawn(function()
-	while gui.Parent do
-		voidBtn.BackgroundColor3 = busy and FILL_ON or FILL
-		voidBtn.TextColor3 = busy and BG or GOLD
-		task.wait(0.2)
+UI.Dropdown(page, "Body part", PARTS, chosenPart, function(v)
+	restorePart()
+	chosenPart = v
+	if active then
+		local p = me.Character and me.Character:FindFirstChild(chosenPart)
+		if p and p:IsA("BasePart") then
+			prevCollide = p.CanCollide
+			p.CanCollide = false
+		end
 	end
 end)
-
-getgenv().SuiryuVoidStop = function()
-	if addConn then addConn:Disconnect() addConn = nil end
-	if remConn then remConn:Disconnect() remConn = nil end
-	setAntivoid(false)
-	pcall(function() if platform then platform:Destroy() end end)
-	gui:Destroy()
-end
-
-closeBtn.MouseButton1Click:Connect(function()
-	getgenv().SuiryuVoidStop()
+UI.Toggle(page, "Glue behind target", false, function(on)
+	setGlue(on)
 end)
+
+local function refreshTargets()
+	targetDD.Refresh(targetOptions(), chosenTarget)
+end
+track(Players.PlayerAdded:Connect(refreshTargets))
+track(Players.PlayerRemoving:Connect(function() task.defer(refreshTargets) end))
+
+-- minimize / close ----------------------------------------------------------
+local minimized = false
+track(minBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	if not minimized then page.Visible = true end
+	local tw = TweenService:Create(main, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {
+		Size = UDim2.new(0, W, 0, minimized and (TOP + 1) or H),
+	})
+	tw.Completed:Connect(function()
+		if minimized then page.Visible = false end
+	end)
+	tw:Play()
+end))
+
+getgenv().AetherGlueStop = function()
+	setGlue(false)
+	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+	conns = {}
+	if gui then gui:Destroy() end
+end
+closeBtn.MouseButton1Click:Connect(function() getgenv().AetherGlueStop() end)
