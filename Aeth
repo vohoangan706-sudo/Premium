@@ -1,0 +1,3858 @@
+-- ======================================================================
+--  AetherfinixLang  (standalone package for the Aetherfinix panel)
+--  Host this file (raw URL) and put the URL in the panel's
+--  PACKAGE_URLS.aether slot. After that the {} editor has a language
+--  button (Lua / Aether) next to Clear.
+--
+--  Aether is a small Python-like language with its OWN interpreter
+--  (lexer, parser and evaluator written in Luau), so it does not need
+--  loadstring. It can call everything Aetherfinix Linux offers (os, ui,
+--  fs, net, storage ...) and the usual Roblox globals (game, workspace,
+--  Instance, Vector3, Color3, Enum ...).
+--  Running this file by itself does nothing: the panel loads it.
+-- ======================================================================
+local context = ...
+if type(context) ~= "table" then
+	warn("AetherfinixLang must be loaded by the Aetherfinix panel.")
+	return
+end
+
+local linuxHooks = context.linuxHooks
+local registerPackage = context.registerPackage
+
+local unpack = table.unpack or unpack
+local floor, huge, mabs, mmin, mmax = math.floor, math.huge, math.abs, math.min, math.max
+local AETHER_VERSION = "1.0"
+local MAX_DEPTH = 150 -- how deep Aether functions may call each other
+
+-- =====================================================================
+--  VALUES
+--  None -> NONE, True/False -> booleans, numbers/strings -> Lua ones,
+--  list -> ListMT table, dict -> DictMT table (keeps insertion order),
+--  functions/classes/instances have their own metatables.
+-- =====================================================================
+local NONE = setmetatable({}, { __tostring = function() return "None" end })
+local ListMT, DictMT, FuncMT, BuiltinMT, BoundMT = {}, {}, {}, {}, {}
+local ClassMT, InstMT, SuperMT, RangeMT, ErrMT = {}, {}, {}, {}, {}
+
+local function newList(t) return setmetatable(t or {}, ListMT) end
+local function newDict() return setmetatable({ keys = {}, vals = {} }, DictMT) end
+
+local function dictSet(d, k, v)
+	if d.vals[k] == nil then d.keys[#d.keys + 1] = k end
+	d.vals[k] = v
+end
+
+local function dictDel(d, k)
+	if d.vals[k] == nil then return false end
+	d.vals[k] = nil
+	for i = 1, #d.keys do
+		if d.keys[i] == k then
+			table.remove(d.keys, i)
+			break
+		end
+	end
+	return true
+end
+
+local function isList(v) return type(v) == "table" and getmetatable(v) == ListMT end
+local function isDict(v) return type(v) == "table" and getmetatable(v) == DictMT end
+
+-- forward declarations (defined further down)
+local callValue, getattr, str, repr, throw, eq
+
+-- =====================================================================
+--  ERRORS
+-- =====================================================================
+local currentLine = 0
+local ExcClasses = {} -- name -> class, filled in with the builtins
+
+local function makeError(kind, msg, line)
+	local cls = ExcClasses[kind] or ExcClasses.RuntimeError
+	local inst = setmetatable({ cls = cls, attrs = { args = newList({ msg }) } }, InstMT)
+	return setmetatable({ exc = inst, line = line or currentLine }, ErrMT)
+end
+
+throw = function(kind, msg, line)
+	error(makeError(kind, msg, line), 0)
+end
+
+-- =====================================================================
+--  STRINGS (utf8 aware: Aether strings index by character)
+-- =====================================================================
+local function isAscii(s) return not s:find("[\128-\255]") end
+
+local function strChars(s)
+	local t = {}
+	if isAscii(s) then
+		for i = 1, #s do t[i] = s:sub(i, i) end
+	else
+		for ch in s:gmatch(utf8.charpattern) do t[#t + 1] = ch end
+	end
+	return t
+end
+
+local function strLen(s)
+	if isAscii(s) then return #s end
+	return #strChars(s)
+end
+
+-- byte position -> 0-based character index
+local function byteToChar(s, bytePos)
+	if isAscii(s) then return bytePos - 1 end
+	return strLen(s:sub(1, bytePos - 1))
+end
+
+local ESCAPES = { n = "\n", t = "\t", r = "\r", ["0"] = "\0", ["\\"] = "\\", ["'"] = "'", ['"'] = '"', a = "\a", b = "\b", f = "\f", v = "\v" }
+
+local function unescape(s)
+	if not s:find("\\", 1, true) then return s end
+	local out, i, n = {}, 1, #s
+	while i <= n do
+		local c = s:sub(i, i)
+		if c == "\\" and i < n then
+			local nx = s:sub(i + 1, i + 1)
+			if nx == "x" then
+				local hex = s:match("^%x%x", i + 2)
+				if hex then
+					out[#out + 1] = string.char(tonumber(hex, 16))
+					i = i + 4
+				else
+					out[#out + 1] = "\\x"
+					i = i + 2
+				end
+			elseif nx == "u" then
+				local hex = s:match("^%x%x%x%x", i + 2)
+				if hex then
+					out[#out + 1] = utf8.char(tonumber(hex, 16))
+					i = i + 6
+				else
+					out[#out + 1] = "\\u"
+					i = i + 2
+				end
+			elseif nx == "\n" then
+				i = i + 2
+			elseif ESCAPES[nx] then
+				out[#out + 1] = ESCAPES[nx]
+				i = i + 2
+			else
+				out[#out + 1] = "\\" .. nx
+				i = i + 2
+			end
+		else
+			out[#out + 1] = c
+			i = i + 1
+		end
+	end
+	return table.concat(out)
+end
+
+-- =====================================================================
+--  LEXER
+-- =====================================================================
+local KEYWORDS = {}
+for word in ("and as assert break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield async await None True False"):gmatch("%S+") do
+	KEYWORDS[word] = true
+end
+
+local OPS3 = { ["**="] = true, ["//="] = true }
+local OPS2 = { ["=="] = true, ["!="] = true, ["<="] = true, [">="] = true, ["**"] = true, ["//"] = true,
+	["+="] = true, ["-="] = true, ["*="] = true, ["/="] = true, ["%="] = true, ["->"] = true }
+local OPS1 = "+-*/%<>=()[]{},:.;"
+
+local function syntaxError(msg, line)
+	throw("SyntaxError", msg, line)
+end
+
+-- the pieces of an f-string: text, or {expression source, format spec, !r/!s}
+local function parseFString(body, raw, line)
+	local parts, text, i, n = {}, {}, 1, #body
+	local function flush()
+		if #text > 0 then
+			local s = table.concat(text)
+			parts[#parts + 1] = { kind = "text", s = raw and s or unescape(s) }
+			text = {}
+		end
+	end
+	while i <= n do
+		local c = body:sub(i, i)
+		if c == "{" and body:sub(i + 1, i + 1) == "{" then
+			text[#text + 1] = "{"
+			i = i + 2
+		elseif c == "}" and body:sub(i + 1, i + 1) == "}" then
+			text[#text + 1] = "}"
+			i = i + 2
+		elseif c == "{" then
+			flush()
+			local depth, j, quote = 0, i + 1, nil
+			local colon = nil
+			while j <= n do
+				local d = body:sub(j, j)
+				if quote then
+					if d == quote then quote = nil end
+				elseif d == "'" or d == '"' then
+					quote = d
+				elseif d == "(" or d == "[" or d == "{" then
+					depth = depth + 1
+				elseif d == ")" or d == "]" then
+					depth = depth - 1
+				elseif d == "}" then
+					if depth == 0 then break end
+					depth = depth - 1
+				elseif d == ":" and depth == 0 and not colon then
+					colon = j
+				end
+				j = j + 1
+			end
+			if j > n then syntaxError("f-string: expecting '}'", line) end
+			local exprSrc = body:sub(i + 1, (colon or j) - 1)
+			local spec = colon and body:sub(colon + 1, j - 1) or ""
+			local conv = nil
+			local base, c2 = exprSrc:match("^(.*)!([rs])%s*$")
+			if base then exprSrc, conv = base, c2 end
+			if not exprSrc:match("%S") then syntaxError("f-string: empty expression", line) end
+			parts[#parts + 1] = { kind = "expr", src = exprSrc, spec = spec, conv = conv, line = line }
+			i = j + 1
+		else
+			text[#text + 1] = c
+			i = i + 1
+		end
+	end
+	flush()
+	return parts
+end
+
+local function tokenize(src, firstLine)
+	local tokens = {}
+	local line = firstLine or 1
+	src = (src:gsub("\r\n", "\n"))
+	src = (src:gsub("\r", "\n"))
+	local pos, len = 1, #src
+	local indents = { 0 }
+	local depth = 0
+	local atLineStart = true
+
+	local function push(tp, val)
+		tokens[#tokens + 1] = { type = tp, value = val, line = line }
+	end
+
+	while pos <= len do
+		if atLineStart and depth == 0 then
+			local col = 0
+			while true do
+				local c = src:sub(pos, pos)
+				if c == " " then
+					col = col + 1
+					pos = pos + 1
+				elseif c == "\t" then
+					col = col + 4
+					pos = pos + 1
+				else
+					break
+				end
+			end
+			local c = src:sub(pos, pos)
+			if c == "\n" then
+				pos = pos + 1
+				line = line + 1
+			elseif c == "#" then
+				while pos <= len and src:sub(pos, pos) ~= "\n" do pos = pos + 1 end
+			elseif c == "" then
+				break
+			else
+				if col > indents[#indents] then
+					indents[#indents + 1] = col
+					push("INDENT")
+				elseif col < indents[#indents] then
+					while col < indents[#indents] do
+						indents[#indents] = nil
+						push("DEDENT")
+					end
+					if col ~= indents[#indents] then
+						syntaxError("unindent does not match any outer indentation level", line)
+					end
+				end
+				atLineStart = false
+			end
+		else
+			local c = src:sub(pos, pos)
+			if c == " " or c == "\t" then
+				pos = pos + 1
+			elseif c == "\\" and src:sub(pos + 1, pos + 1) == "\n" then
+				pos = pos + 2
+				line = line + 1
+			elseif c == "\n" then
+				if depth == 0 then
+					push("NEWLINE")
+					atLineStart = true
+				end
+				pos = pos + 1
+				line = line + 1
+			elseif c == "#" then
+				while pos <= len and src:sub(pos, pos) ~= "\n" do pos = pos + 1 end
+			elseif c:match("%d") or (c == "." and src:sub(pos + 1, pos + 1):match("%d")) then
+				local hex = src:match("^0[xX]%x+", pos)
+				if hex then
+					push("NUM", tonumber(hex:sub(3), 16))
+					pos = pos + #hex
+				else
+					local intPart = src:match("^[%d_]+", pos) or ""
+					local p = pos + #intPart
+					local frac = ""
+					if src:sub(p, p) == "." and src:sub(p + 1, p + 1):match("%d") then
+						frac = src:match("^%.[%d_]+", p)
+						p = p + #frac
+					end
+					local exp = src:match("^[eE][%+%-]?%d+", p) or ""
+					p = p + #exp
+					local text = (intPart .. frac .. exp):gsub("_", "")
+					push("NUM", tonumber(text))
+					pos = p
+				end
+			elseif c:match("[%a_\128-\255]") then
+				local word = src:match("^[%w_\128-\255]+", pos)
+				local after = src:sub(pos + #word, pos + #word)
+				local lower = word:lower()
+				if (after == '"' or after == "'") and (lower == "f" or lower == "r" or lower == "b" or lower == "fr" or lower == "rf" or lower == "br" or lower == "rb") then
+					-- string with a prefix: fall through to the string reader below
+					pos = pos + #word
+					c = after
+					local isF = lower:find("f", 1, true) ~= nil
+					local isRaw = lower:find("r", 1, true) ~= nil
+					local q3 = src:sub(pos, pos + 2) == c .. c .. c
+					local quoteLen = q3 and 3 or 1
+					local close = q3 and (c .. c .. c) or c
+					local i = pos + quoteLen
+					local startLine = line
+					local startI = i
+					while true do
+						if i > len then syntaxError("unterminated string", startLine) end
+						local d = src:sub(i, i)
+						if d == "\\" then
+							if src:sub(i + 1, i + 1) == "\n" then line = line + 1 end
+							i = i + 2
+						elseif src:sub(i, i + quoteLen - 1) == close then
+							break
+						elseif d == "\n" then
+							if not q3 then syntaxError("unterminated string", startLine) end
+							line = line + 1
+							i = i + 1
+						else
+							i = i + 1
+						end
+					end
+					local body = src:sub(startI, i - 1)
+					pos = i + quoteLen
+					if isF then
+						tokens[#tokens + 1] = { type = "FSTR", value = parseFString(body, isRaw, startLine), line = startLine }
+					else
+						tokens[#tokens + 1] = { type = "STR", value = isRaw and body or unescape(body), line = startLine }
+					end
+				else
+					pos = pos + #word
+					if KEYWORDS[word] then push("KW", word) else push("NAME", word) end
+				end
+			elseif c == '"' or c == "'" then
+				local q3 = src:sub(pos, pos + 2) == c .. c .. c
+				local quoteLen = q3 and 3 or 1
+				local close = q3 and (c .. c .. c) or c
+				local i = pos + quoteLen
+				local startLine = line
+				local startI = i
+				while true do
+					if i > len then syntaxError("unterminated string", startLine) end
+					local d = src:sub(i, i)
+					if d == "\\" then
+						if src:sub(i + 1, i + 1) == "\n" then line = line + 1 end
+						i = i + 2
+					elseif src:sub(i, i + quoteLen - 1) == close then
+						break
+					elseif d == "\n" then
+						if not q3 then syntaxError("unterminated string", startLine) end
+						line = line + 1
+						i = i + 1
+					else
+						i = i + 1
+					end
+				end
+				tokens[#tokens + 1] = { type = "STR", value = unescape(src:sub(startI, i - 1)), line = startLine }
+				pos = i + quoteLen
+			else
+				local three, two = src:sub(pos, pos + 2), src:sub(pos, pos + 1)
+				if OPS3[three] then
+					push("OP", three)
+					pos = pos + 3
+				elseif OPS2[two] then
+					push("OP", two)
+					pos = pos + 2
+				elseif OPS1:find(c, 1, true) then
+					if c == "(" or c == "[" or c == "{" then
+						depth = depth + 1
+					elseif c == ")" or c == "]" or c == "}" then
+						depth = mmax(0, depth - 1)
+					end
+					push("OP", c)
+					pos = pos + 1
+				else
+					syntaxError("unexpected character '" .. c .. "'", line)
+				end
+			end
+		end
+	end
+
+	if #tokens > 0 and tokens[#tokens].type ~= "NEWLINE" then push("NEWLINE") end
+	while #indents > 1 do
+		indents[#indents] = nil
+		push("DEDENT")
+	end
+	push("EOF")
+	return tokens
+end
+
+-- =====================================================================
+--  PARSER  (tokens -> syntax tree)
+-- =====================================================================
+local COMPARE_OPS = { ["<"] = true, [">"] = true, ["<="] = true, [">="] = true, ["=="] = true, ["!="] = true }
+local AUG_OPS = { ["+="] = "+", ["-="] = "-", ["*="] = "*", ["/="] = "/", ["//="] = "//", ["%="] = "%", ["**="] = "**" }
+
+local function parseProgram(tokenList)
+	local tokens = tokenList
+	local pos = 1
+
+	local parseExpr, parseOr, parsePostfix, parseBlock, parseStatementInto, parseExprList
+
+	local function peek() return tokens[pos] end
+	local function advance()
+		local t = tokens[pos]
+		pos = pos + 1
+		return t
+	end
+
+	local function describe(tok)
+		if tok.type == "NEWLINE" then return "end of line" end
+		if tok.type == "EOF" then return "end of file" end
+		if tok.type == "INDENT" then return "indent" end
+		if tok.type == "DEDENT" then return "dedent" end
+		return "'" .. tostring(tok.value) .. "'"
+	end
+
+	local function fail(msg, tok)
+		tok = tok or peek()
+		syntaxError(msg or ("invalid syntax near " .. describe(tok)), tok.line)
+	end
+
+	local function isOp(v)
+		local t = tokens[pos]
+		return t.type == "OP" and t.value == v
+	end
+	local function isKw(v)
+		local t = tokens[pos]
+		return t.type == "KW" and t.value == v
+	end
+	local function acceptOp(v)
+		if isOp(v) then
+			pos = pos + 1
+			return true
+		end
+		return false
+	end
+	local function acceptKw(v)
+		if isKw(v) then
+			pos = pos + 1
+			return true
+		end
+		return false
+	end
+	local function expectOp(v)
+		if not acceptOp(v) then fail("expected '" .. v .. "' but found " .. describe(peek())) end
+	end
+	local function expectKw(v)
+		if not acceptKw(v) then fail("expected '" .. v .. "' but found " .. describe(peek())) end
+	end
+	local function expectName()
+		local t = peek()
+		if t.type ~= "NAME" then fail("expected a name but found " .. describe(t)) end
+		pos = pos + 1
+		return t.value
+	end
+
+	local function atExprEnd()
+		local t = peek()
+		if t.type == "NEWLINE" or t.type == "EOF" then return true end
+		if t.type == "OP" then
+			local v = t.value
+			if v == ")" or v == "]" or v == "}" or v == "=" or v == ":" or v == ";" or AUG_OPS[v] then return true end
+		end
+		return false
+	end
+
+	-- expressions inside f-strings are parsed with a fresh token list
+	local function parseSub(src, line)
+		local savedTokens, savedPos = tokens, pos
+		tokens, pos = tokenize(src, line), 1
+		local e = parseExprList()
+		local t = peek()
+		if t.type ~= "NEWLINE" and t.type ~= "EOF" then fail(nil, t) end
+		tokens, pos = savedTokens, savedPos
+		return e
+	end
+
+	local function parseParams(isLambda)
+		local params = {}
+		local closer = isLambda and ":" or ")"
+		while not isOp(closer) do
+			if acceptOp("**") then
+				params[#params + 1] = { kind = "dstar", name = expectName() }
+			elseif acceptOp("*") then
+				params[#params + 1] = { kind = "star", name = expectName() }
+			else
+				local p = { kind = "pos", name = expectName() }
+				if not isLambda and acceptOp(":") then p.ann = parseExpr() end
+				if acceptOp("=") then p.default = parseExpr() end
+				params[#params + 1] = p
+			end
+			if not acceptOp(",") then break end
+		end
+		return params
+	end
+
+	local function parseCompClauses()
+		local clauses = {}
+		while isKw("for") do
+			advance()
+			-- targets
+			local first = parsePostfix()
+			local target = first
+			if isOp(",") then
+				local items = { first }
+				while acceptOp(",") do
+					if isKw("in") then break end
+					items[#items + 1] = parsePostfix()
+				end
+				target = { t = "Tuple", items = items, line = first.line }
+			end
+			expectKw("in")
+			local clause = { target = target, iter = parseOr(), conds = {} }
+			while isKw("if") do
+				advance()
+				clause.conds[#clause.conds + 1] = parseOr()
+			end
+			clauses[#clauses + 1] = clause
+		end
+		return clauses
+	end
+
+	local function parseCallArgs()
+		local args = {}
+		while not isOp(")") do
+			if acceptOp("**") then
+				args[#args + 1] = { kind = "dstar", value = parseExpr() }
+			elseif acceptOp("*") then
+				args[#args + 1] = { kind = "star", value = parseExpr() }
+			elseif peek().type == "NAME" and tokens[pos + 1].type == "OP" and tokens[pos + 1].value == "=" then
+				local name = advance().value
+				advance()
+				args[#args + 1] = { kind = "kw", name = name, value = parseExpr() }
+			else
+				local e = parseExpr()
+				if isKw("for") then
+					e = { t = "ListComp", elt = e, clauses = parseCompClauses(), line = e.line }
+				end
+				args[#args + 1] = { kind = "pos", value = e }
+			end
+			if not acceptOp(",") then break end
+		end
+		expectOp(")")
+		return args
+	end
+
+	local function parseSubscript()
+		local lo, hi, step
+		if not isOp(":") then
+			lo = parseExpr()
+			if not isOp(":") then return lo end
+		end
+		advance() -- the first ':'
+		if not isOp(":") and not isOp("]") then hi = parseExpr() end
+		if acceptOp(":") then
+			if not isOp("]") then step = parseExpr() end
+		end
+		return { t = "Slice", lo = lo, hi = hi, step = step }
+	end
+
+	local function parseAtom()
+		local tok = advance()
+		local tp = tok.type
+		if tp == "NUM" then
+			return { t = "Num", v = tok.value, line = tok.line }
+		elseif tp == "STR" then
+			local s = tok.value
+			while peek().type == "STR" do s = s .. advance().value end
+			return { t = "Str", v = s, line = tok.line }
+		elseif tp == "FSTR" then
+			local parts = {}
+			for i, p in ipairs(tok.value) do
+				if p.kind == "text" then
+					parts[i] = p
+				else
+					parts[i] = { kind = "expr", node = parseSub(p.src, p.line), spec = p.spec, conv = p.conv }
+				end
+			end
+			return { t = "FStr", parts = parts, line = tok.line }
+		elseif tp == "NAME" then
+			return { t = "Name", name = tok.value, line = tok.line }
+		elseif tp == "KW" then
+			if tok.value == "True" then return { t = "Const", v = true, line = tok.line } end
+			if tok.value == "False" then return { t = "Const", v = false, line = tok.line } end
+			if tok.value == "None" then return { t = "Const", v = NONE, line = tok.line } end
+			if tok.value == "lambda" then
+				pos = pos - 1
+				return parseExpr()
+			end
+			if tok.value == "yield" or tok.value == "async" or tok.value == "await" or tok.value == "with" then
+				fail("'" .. tok.value .. "' is not supported in Aether", tok)
+			end
+			fail(nil, tok)
+		elseif tp == "OP" then
+			local v = tok.value
+			if v == "(" then
+				if acceptOp(")") then return { t = "Tuple", items = {}, line = tok.line } end
+				local first = parseExpr()
+				if isKw("for") then
+					local clauses = parseCompClauses()
+					expectOp(")")
+					return { t = "ListComp", elt = first, clauses = clauses, line = tok.line }
+				end
+				if isOp(",") then
+					local items = { first }
+					while acceptOp(",") do
+						if isOp(")") then break end
+						items[#items + 1] = parseExpr()
+					end
+					expectOp(")")
+					return { t = "Tuple", items = items, line = tok.line }
+				end
+				expectOp(")")
+				return first
+			elseif v == "[" then
+				if acceptOp("]") then return { t = "List", items = {}, line = tok.line } end
+				local first = parseExpr()
+				if isKw("for") then
+					local clauses = parseCompClauses()
+					expectOp("]")
+					return { t = "ListComp", elt = first, clauses = clauses, line = tok.line }
+				end
+				local items = { first }
+				while acceptOp(",") do
+					if isOp("]") then break end
+					items[#items + 1] = parseExpr()
+				end
+				expectOp("]")
+				return { t = "List", items = items, line = tok.line }
+			elseif v == "{" then
+				if acceptOp("}") then return { t = "Dict", keys = {}, vals = {}, line = tok.line } end
+				local firstKey = parseExpr()
+				if not isOp(":") then fail("set literals are not supported in Aether (use a list or dict)", tok) end
+				advance()
+				local firstVal = parseExpr()
+				if isKw("for") then
+					local clauses = parseCompClauses()
+					expectOp("}")
+					return { t = "DictComp", key = firstKey, val = firstVal, clauses = clauses, line = tok.line }
+				end
+				local keys, vals = { firstKey }, { firstVal }
+				while acceptOp(",") do
+					if isOp("}") then break end
+					keys[#keys + 1] = parseExpr()
+					expectOp(":")
+					vals[#vals + 1] = parseExpr()
+				end
+				expectOp("}")
+				return { t = "Dict", keys = keys, vals = vals, line = tok.line }
+			end
+		end
+		fail(nil, tok)
+	end
+
+	parsePostfix = function()
+		local e = parseAtom()
+		while true do
+			local tok = peek()
+			if tok.type ~= "OP" then break end
+			if tok.value == "." then
+				advance()
+				local nameTok = peek()
+				if nameTok.type ~= "NAME" and nameTok.type ~= "KW" then fail("expected a name after '.'") end
+				advance()
+				e = { t = "Attr", obj = e, name = nameTok.value, line = tok.line }
+			elseif tok.value == "(" then
+				advance()
+				e = { t = "Call", fn = e, args = parseCallArgs(), line = tok.line }
+			elseif tok.value == "[" then
+				advance()
+				local idx = parseSubscript()
+				expectOp("]")
+				e = { t = "Index", obj = e, idx = idx, line = tok.line }
+			else
+				break
+			end
+		end
+		return e
+	end
+
+	local parseUnary
+	local function parsePower()
+		local base = parsePostfix()
+		if isOp("**") then
+			local line = advance().line
+			return { t = "BinOp", op = "**", l = base, r = parseUnary(), line = line }
+		end
+		return base
+	end
+
+	parseUnary = function()
+		local tok = peek()
+		if tok.type == "OP" and tok.value == "-" then
+			advance()
+			return { t = "Neg", e = parseUnary(), line = tok.line }
+		elseif tok.type == "OP" and tok.value == "+" then
+			advance()
+			return { t = "Pos", e = parseUnary(), line = tok.line }
+		end
+		return parsePower()
+	end
+
+	local function parseTerm()
+		local left = parseUnary()
+		while true do
+			local tok = peek()
+			if tok.type == "OP" and (tok.value == "*" or tok.value == "/" or tok.value == "//" or tok.value == "%") then
+				advance()
+				left = { t = "BinOp", op = tok.value, l = left, r = parseUnary(), line = tok.line }
+			else
+				break
+			end
+		end
+		return left
+	end
+
+	local function parseArith()
+		local left = parseTerm()
+		while true do
+			local tok = peek()
+			if tok.type == "OP" and (tok.value == "+" or tok.value == "-") then
+				advance()
+				left = { t = "BinOp", op = tok.value, l = left, r = parseTerm(), line = tok.line }
+			else
+				break
+			end
+		end
+		return left
+	end
+
+	local function parseCompare()
+		local left = parseArith()
+		local ops, rights
+		while true do
+			local tok = peek()
+			local op
+			if tok.type == "OP" and COMPARE_OPS[tok.value] then
+				op = tok.value
+				advance()
+			elseif tok.type == "KW" and tok.value == "in" then
+				op = "in"
+				advance()
+			elseif tok.type == "KW" and tok.value == "not" and tokens[pos + 1].type == "KW" and tokens[pos + 1].value == "in" then
+				op = "not in"
+				pos = pos + 2
+			elseif tok.type == "KW" and tok.value == "is" then
+				advance()
+				if acceptKw("not") then op = "is not" else op = "is" end
+			else
+				break
+			end
+			ops = ops or {}
+			rights = rights or {}
+			ops[#ops + 1] = op
+			rights[#rights + 1] = parseArith()
+		end
+		if not ops then return left end
+		return { t = "Compare", first = left, ops = ops, rest = rights, line = peek().line }
+	end
+
+	local function parseNot()
+		local tok = peek()
+		if tok.type == "KW" and tok.value == "not" then
+			advance()
+			return { t = "Not", e = parseNot(), line = tok.line }
+		end
+		return parseCompare()
+	end
+
+	local function parseAnd()
+		local left = parseNot()
+		while isKw("and") do
+			local line = advance().line
+			left = { t = "BoolOp", op = "and", l = left, r = parseNot(), line = line }
+		end
+		return left
+	end
+
+	parseOr = function()
+		local left = parseAnd()
+		while isKw("or") do
+			local line = advance().line
+			left = { t = "BoolOp", op = "or", l = left, r = parseAnd(), line = line }
+		end
+		return left
+	end
+
+	parseExpr = function()
+		local tok = peek()
+		if tok.type == "KW" and tok.value == "lambda" then
+			advance()
+			local params = parseParams(true)
+			expectOp(":")
+			return { t = "Lambda", params = params, body = parseExpr(), line = tok.line }
+		end
+		local e = parseOr()
+		if isKw("if") then
+			local line = advance().line
+			local cond = parseOr()
+			expectKw("else")
+			return { t = "IfExp", cond = cond, a = e, b = parseExpr(), line = line }
+		end
+		return e
+	end
+
+	parseExprList = function()
+		local first = parseExpr()
+		if not isOp(",") then return first end
+		local items = { first }
+		while acceptOp(",") do
+			if atExprEnd() then break end
+			items[#items + 1] = parseExpr()
+		end
+		return { t = "Tuple", items = items, line = first.line }
+	end
+
+	-- ---------------------------------------------------------------
+	--  statements
+	-- ---------------------------------------------------------------
+	local function validateTarget(node)
+		local tp = node.t
+		if tp == "Name" or tp == "Attr" or tp == "Index" then return end
+		if tp == "Tuple" or tp == "List" then
+			for _, item in ipairs(node.items) do validateTarget(item) end
+			return
+		end
+		syntaxError("cannot assign to this expression", node.line)
+	end
+
+	local function parseSimple()
+		local tok = peek()
+		local line = tok.line
+		if tok.type == "KW" then
+			local k = tok.value
+			if k == "pass" then
+				advance()
+				return { t = "Pass", line = line }
+			elseif k == "break" then
+				advance()
+				return { t = "Break", line = line }
+			elseif k == "continue" then
+				advance()
+				return { t = "Continue", line = line }
+			elseif k == "return" then
+				advance()
+				local value
+				if not atExprEnd() then value = parseExprList() end
+				return { t = "Return", value = value, line = line }
+			elseif k == "global" or k == "nonlocal" then
+				advance()
+				local names = { expectName() }
+				while acceptOp(",") do names[#names + 1] = expectName() end
+				return { t = k == "global" and "Global" or "Nonlocal", names = names, line = line }
+			elseif k == "import" then
+				advance()
+				local names = {}
+				repeat
+					local mod = expectName()
+					while acceptOp(".") do mod = mod .. "." .. expectName() end
+					local alias
+					if acceptKw("as") then alias = expectName() end
+					names[#names + 1] = { mod = mod, alias = alias }
+				until not acceptOp(",")
+				return { t = "Import", names = names, line = line }
+			elseif k == "from" then
+				advance()
+				local mod = expectName()
+				while acceptOp(".") do mod = mod .. "." .. expectName() end
+				expectKw("import")
+				local names = {}
+				if acceptOp("*") then
+					names = "*"
+				else
+					local paren = acceptOp("(")
+					repeat
+						if paren and isOp(")") then break end
+						local n = expectName()
+						local alias
+						if acceptKw("as") then alias = expectName() end
+						names[#names + 1] = { name = n, alias = alias }
+					until not acceptOp(",")
+					if paren then expectOp(")") end
+				end
+				return { t = "FromImport", mod = mod, names = names, line = line }
+			elseif k == "del" then
+				advance()
+				local first = parseExprList()
+				local targets = first.t == "Tuple" and first.items or { first }
+				for _, target in ipairs(targets) do validateTarget(target) end
+				return { t = "Del", targets = targets, line = line }
+			elseif k == "assert" then
+				advance()
+				local test = parseExpr()
+				local msg
+				if acceptOp(",") then msg = parseExpr() end
+				return { t = "Assert", test = test, msg = msg, line = line }
+			elseif k == "raise" then
+				advance()
+				local exc
+				if not atExprEnd() then
+					exc = parseExpr()
+					if acceptKw("from") then parseExpr() end
+				end
+				return { t = "Raise", exc = exc, line = line }
+			elseif k == "with" or k == "yield" or k == "async" or k == "await" then
+				fail("'" .. k .. "' is not supported in Aether", tok)
+			end
+		end
+
+		local isConst = false
+		do
+			local ct, nt = peek(), tokens[pos + 1]
+			if ct.type == "NAME" and ct.value == "const" and nt and nt.type == "NAME" then
+				advance()
+				isConst = true
+			end
+		end
+		local first = parseExprList()
+		if isOp(":") and first.t == "Name" then
+			advance()
+			local ann = parseExpr()
+			local value
+			if acceptOp("=") then value = parseExprList() end
+			return { t = "AnnAssign", target = first, ann = ann, value = value, const = isConst, line = line }
+		end
+		if isConst and first.t == "Name" and isOp("=") then
+			advance()
+			return { t = "AnnAssign", target = first, value = parseExprList(), const = true, line = line }
+		end
+		if isOp("=") then
+			local targets = { first }
+			local value
+			while acceptOp("=") do
+				local rhs = parseExprList()
+				if isOp("=") then targets[#targets + 1] = rhs else value = rhs end
+			end
+			for _, target in ipairs(targets) do validateTarget(target) end
+			return { t = "Assign", targets = targets, value = value, line = line }
+		end
+		local t2 = peek()
+		if t2.type == "OP" and AUG_OPS[t2.value] then
+			advance()
+			validateTarget(first)
+			if first.t == "Tuple" then fail("illegal expression for augmented assignment", t2) end
+			return { t = "AugAssign", target = first, op = AUG_OPS[t2.value], value = parseExprList(), line = line }
+		end
+		return { t = "ExprStmt", e = first, line = line }
+	end
+
+	local function parseSimpleLine(list)
+		list[#list + 1] = parseSimple()
+		while acceptOp(";") do
+			local t = peek()
+			if t.type == "NEWLINE" or t.type == "EOF" then break end
+			list[#list + 1] = parseSimple()
+		end
+		local t = peek()
+		if t.type == "NEWLINE" then
+			advance()
+		elseif t.type ~= "EOF" then
+			fail(nil, t)
+		end
+	end
+
+	parseBlock = function()
+		expectOp(":")
+		local body = {}
+		if peek().type == "NEWLINE" then
+			advance()
+			if peek().type ~= "INDENT" then fail("expected an indented block") end
+			advance()
+			while peek().type ~= "DEDENT" and peek().type ~= "EOF" do
+				parseStatementInto(body)
+			end
+			if peek().type == "DEDENT" then advance() end
+		else
+			parseSimpleLine(body)
+		end
+		return body
+	end
+
+	local function parseIf()
+		local line = advance().line
+		local tests = { { cond = parseExpr() } }
+		tests[1].body = parseBlock()
+		local orelse
+		while true do
+			if isKw("elif") then
+				advance()
+				local c = parseExpr()
+				tests[#tests + 1] = { cond = c, body = parseBlock() }
+			elseif isKw("else") then
+				advance()
+				orelse = parseBlock()
+				break
+			else
+				break
+			end
+		end
+		return { t = "If", tests = tests, orelse = orelse, line = line }
+	end
+
+	local function parseWhile()
+		local line = advance().line
+		local cond = parseExpr()
+		local node = { t = "While", cond = cond, body = parseBlock(), line = line }
+		if isKw("else") then
+			advance()
+			node.orelse = parseBlock()
+		end
+		return node
+	end
+
+	local function parseFor()
+		local line = advance().line
+		local first = parsePostfix()
+		local target = first
+		if isOp(",") then
+			local items = { first }
+			while acceptOp(",") do
+				if isKw("in") then break end
+				items[#items + 1] = parsePostfix()
+			end
+			target = { t = "Tuple", items = items, line = line }
+		end
+		validateTarget(target)
+		expectKw("in")
+		local iter = parseExprList()
+		local body = parseBlock()
+		local orelse
+		if isKw("else") then
+			advance()
+			orelse = parseBlock()
+		end
+		return { t = "For", target = target, iter = iter, body = body, orelse = orelse, line = line }
+	end
+
+	local function parseDef()
+		local line = advance().line
+		local name = expectName()
+		expectOp("(")
+		local params = parseParams(false)
+		expectOp(")")
+		local ret
+		if acceptOp("->") then ret = parseExpr() end
+		return { t = "Def", name = name, params = params, ret = ret, body = parseBlock(), line = line }
+	end
+
+	local function parseClass()
+		local line = advance().line
+		local name = expectName()
+		local bases = {}
+		if acceptOp("(") then
+			while not isOp(")") do
+				bases[#bases + 1] = parseExpr()
+				if not acceptOp(",") then break end
+			end
+			expectOp(")")
+		end
+		return { t = "Class", name = name, bases = bases, body = parseBlock(), line = line }
+	end
+
+	local function parseTry()
+		local line = advance().line
+		local node = { t = "Try", body = parseBlock(), handlers = {}, line = line }
+		while isKw("except") do
+			advance()
+			local h = {}
+			if not isOp(":") then
+				h.kind = parseExpr()
+				if acceptKw("as") then h.name = expectName() end
+			end
+			h.body = parseBlock()
+			node.handlers[#node.handlers + 1] = h
+		end
+		if isKw("else") and #node.handlers > 0 then
+			advance()
+			node.orelse = parseBlock()
+		end
+		if isKw("finally") then
+			advance()
+			node.final = parseBlock()
+		end
+		if #node.handlers == 0 and not node.final then fail("'try' needs an 'except' or 'finally'") end
+		return node
+	end
+
+	parseStatementInto = function(list)
+		local tok = peek()
+		if tok.type == "INDENT" then fail("unexpected indent", tok) end
+		if tok.type == "KW" then
+			local k = tok.value
+			if k == "if" then list[#list + 1] = parseIf() return end
+			if k == "while" then list[#list + 1] = parseWhile() return end
+			if k == "for" then list[#list + 1] = parseFor() return end
+			if k == "def" then list[#list + 1] = parseDef() return end
+			if k == "class" then list[#list + 1] = parseClass() return end
+			if k == "try" then list[#list + 1] = parseTry() return end
+			if k == "elif" or k == "else" or k == "except" or k == "finally" then
+				fail("unexpected '" .. k .. "'", tok)
+			end
+		end
+		parseSimpleLine(list)
+	end
+
+	local program = {}
+	while peek().type ~= "EOF" do
+		if peek().type == "NEWLINE" then
+			advance()
+		else
+			parseStatementInto(program)
+		end
+	end
+	return program
+end
+
+-- =====================================================================
+--  VALUE HELPERS
+-- =====================================================================
+local HOST = nil -- set by the glue at the bottom (print, sleep, yield, globals ...)
+local steps, depth = 0, 0
+local stopRequested = false
+local currentExc = nil
+local rootScope = nil
+local printBuffer = ""
+
+local function typeName(v)
+	if v == nil or v == NONE then return "NoneType" end
+	local t = type(v)
+	if t == "number" then return (v == floor(v)) and "int" or "float" end
+	if t == "boolean" then return "bool" end
+	if t == "string" then return "str" end
+	if t == "function" then return "function" end
+	if t == "table" then
+		local mt = getmetatable(v)
+		if mt == ListMT then return "list" end
+		if mt == DictMT then return "dict" end
+		if mt == FuncMT then return "function" end
+		if mt == BuiltinMT then return "builtin_function_or_method" end
+		if mt == BoundMT then return "method" end
+		if mt == ClassMT then return "type" end
+		if mt == InstMT then return v.cls.name end
+		if mt == RangeMT then return "range" end
+		return "table"
+	end
+	local ok, name = pcall(function() return (typeof or type)(v) end)
+	return ok and name or t
+end
+
+local function fmtNumber(n)
+	if n ~= n then return "nan" end
+	if n == huge then return "inf" end
+	if n == -huge then return "-inf" end
+	if n == floor(n) and mabs(n) < 1e15 then return string.format("%d", n) end
+	return (string.format("%.14g", n))
+end
+
+local function reprString(s)
+	local q = "'"
+	if s:find("'", 1, true) and not s:find('"', 1, true) then q = '"' end
+	s = s:gsub("\\", "\\\\")
+	s = s:gsub("\n", "\\n")
+	s = s:gsub("\t", "\\t")
+	s = s:gsub("\r", "\\r")
+	if q == "'" then s = s:gsub("'", "\\'") end
+	return q .. s .. q
+end
+
+local function rangeLen(r)
+	local n
+	if r.step > 0 then n = (r.stop - r.start + r.step - 1) / r.step else n = (r.start - r.stop - r.step - 1) / (-r.step) end
+	n = floor(n)
+	return n > 0 and n or 0
+end
+
+local function classLookup(cls, name)
+	local v = cls.attrs[name]
+	if v ~= nil then return v, cls end
+	for _, b in ipairs(cls.bases) do
+		local r, owner = classLookup(b, name)
+		if r ~= nil then return r, owner end
+	end
+	return nil
+end
+
+local function isSubclass(cls, target)
+	if cls == target then return true end
+	for _, b in ipairs(cls.bases) do
+		if isSubclass(b, target) then return true end
+	end
+	return false
+end
+
+local function excMessage(inst)
+	local list = inst.attrs.args
+	if not isList(list) or #list == 0 then return "" end
+	if #list == 1 then return str(list[1]) end
+	return repr(list)
+end
+
+repr = function(v, level)
+	level = level or 0
+	if v == nil or v == NONE then return "None" end
+	local t = type(v)
+	if t == "boolean" then return v and "True" or "False" end
+	if t == "number" then return fmtNumber(v) end
+	if t == "string" then return reprString(v) end
+	if t == "table" then
+		if level > 6 then return "..." end
+		local mt = getmetatable(v)
+		if mt == ListMT then
+			local parts = {}
+			for i = 1, #v do parts[i] = repr(v[i], level + 1) end
+			return "[" .. table.concat(parts, ", ") .. "]"
+		elseif mt == DictMT then
+			local parts = {}
+			for i, k in ipairs(v.keys) do parts[i] = repr(k, level + 1) .. ": " .. repr(v.vals[k], level + 1) end
+			return "{" .. table.concat(parts, ", ") .. "}"
+		elseif mt == FuncMT then
+			return "<function " .. tostring(v.name) .. ">"
+		elseif mt == BuiltinMT then
+			return "<built-in function " .. tostring(v.name) .. ">"
+		elseif mt == BoundMT then
+			return "<bound method>"
+		elseif mt == ClassMT then
+			return "<class '" .. v.name .. "'>"
+		elseif mt == InstMT then
+			local m = classLookup(v.cls, "__repr__")
+			if m ~= nil then
+				return str(callValue(setmetatable({ self = v, fn = m }, BoundMT), {}, nil))
+			end
+			if isSubclass(v.cls, ExcClasses.BaseException) then
+				return v.cls.name .. "(" .. repr(v.attrs.args and #v.attrs.args == 1 and v.attrs.args[1] or v.attrs.args or NONE, level + 1) .. ")"
+			end
+			return "<" .. v.cls.name .. " object>"
+		elseif mt == RangeMT then
+			if v.step == 1 then return "range(" .. fmtNumber(v.start) .. ", " .. fmtNumber(v.stop) .. ")" end
+			return "range(" .. fmtNumber(v.start) .. ", " .. fmtNumber(v.stop) .. ", " .. fmtNumber(v.step) .. ")"
+		elseif mt == SuperMT then
+			return "<super>"
+		end
+		-- a table from the host (a Roblox/Linux API object): show a short preview
+		local parts, count = {}, 0
+		if #v > 0 then
+			for i = 1, #v do
+				count = count + 1
+				if count > 20 then parts[#parts + 1] = "..." break end
+				parts[#parts + 1] = repr(v[i], level + 1)
+			end
+			return "[" .. table.concat(parts, ", ") .. "]"
+		end
+		for k, val in pairs(v) do
+			count = count + 1
+			if count > 20 then parts[#parts + 1] = "..." break end
+			parts[#parts + 1] = repr(k, level + 1) .. ": " .. repr(val, level + 1)
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	end
+	if t == "function" then return "<host function>" end
+	return tostring(v)
+end
+
+str = function(v)
+	if type(v) == "string" then return v end
+	if type(v) == "table" and getmetatable(v) == InstMT then
+		local m = classLookup(v.cls, "__str__")
+		if m ~= nil then
+			local r = callValue(setmetatable({ self = v, fn = m }, BoundMT), {}, nil)
+			return type(r) == "string" and r or str(r)
+		end
+		if isSubclass(v.cls, ExcClasses.BaseException) then return excMessage(v) end
+	end
+	return repr(v)
+end
+
+local function truthy(v)
+	if v == nil or v == false or v == NONE or v == 0 or v == "" then return false end
+	if type(v) == "table" then
+		local mt = getmetatable(v)
+		if mt == ListMT then return #v > 0 end
+		if mt == DictMT then return #v.keys > 0 end
+		if mt == RangeMT then return rangeLen(v) > 0 end
+	end
+	return true
+end
+
+eq = function(a, b)
+	if a == b then return true end
+	if type(a) == "table" and type(b) == "table" then
+		local ma, mb = getmetatable(a), getmetatable(b)
+		if ma == ListMT and mb == ListMT then
+			if #a ~= #b then return false end
+			for i = 1, #a do
+				if not eq(a[i], b[i]) then return false end
+			end
+			return true
+		elseif ma == DictMT and mb == DictMT then
+			if #a.keys ~= #b.keys then return false end
+			for _, k in ipairs(a.keys) do
+				local bv = b.vals[k]
+				if bv == nil or not eq(a.vals[k], bv) then return false end
+			end
+			return true
+		elseif ma == InstMT and mb == InstMT then
+			local m = classLookup(a.cls, "__eq__")
+			if m ~= nil then return truthy(callValue(setmetatable({ self = a, fn = m }, BoundMT), { b }, nil)) end
+		end
+	end
+	return false
+end
+
+local function lessThan(a, b)
+	local ta, tb = type(a), type(b)
+	if (ta == "number" and tb == "number") or (ta == "string" and tb == "string") then return a < b end
+	if isList(a) and isList(b) then
+		for i = 1, mmin(#a, #b) do
+			if not eq(a[i], b[i]) then return lessThan(a[i], b[i]) end
+		end
+		return #a < #b
+	end
+	if ta == "table" and getmetatable(a) == InstMT then
+		local m = classLookup(a.cls, "__lt__")
+		if m ~= nil then return truthy(callValue(setmetatable({ self = a, fn = m }, BoundMT), { b }, nil)) end
+	end
+	local ok, r = pcall(function() return a < b end)
+	if ok then return r end
+	throw("TypeError", "'<' not supported between instances of '" .. typeName(a) .. "' and '" .. typeName(b) .. "'")
+end
+
+local function checkHashable(k)
+	if type(k) == "table" then
+		local mt = getmetatable(k)
+		if mt == ListMT or mt == DictMT then throw("TypeError", "unhashable type: '" .. typeName(k) .. "'") end
+	end
+	if k == nil then throw("TypeError", "None key") end
+end
+
+local function toInt(v, what)
+	if type(v) ~= "number" or v ~= floor(v) then
+		throw("TypeError", (what or "index") .. " must be an integer, not '" .. typeName(v) .. "'")
+	end
+	return v
+end
+
+-- ---------------------------------------------------------------------
+--  iteration:  makeIter(value) returns  next() -> true, item | false
+-- ---------------------------------------------------------------------
+local function makeIter(v)
+	local t = type(v)
+	if t == "table" then
+		local mt = getmetatable(v)
+		if mt == ListMT then
+			local i = 0
+			return function()
+				i = i + 1
+				if i <= #v then return true, v[i] end
+				return false
+			end
+		elseif mt == DictMT then
+			local snapshot, i = { unpack(v.keys) }, 0
+			return function()
+				i = i + 1
+				if i <= #snapshot then return true, snapshot[i] end
+				return false
+			end
+		elseif mt == RangeMT then
+			local cur, n = v.start, rangeLen(v)
+			local k = 0
+			return function()
+				if k >= n then return false end
+				local val = cur + k * v.step
+				k = k + 1
+				return true, val
+			end
+		elseif mt == InstMT then
+			local m = classLookup(v.cls, "__iter__")
+			if m ~= nil then
+				local it = callValue(setmetatable({ self = v, fn = m }, BoundMT), {}, nil)
+				if it ~= v then return makeIter(it) end
+			end
+			local nx = classLookup(v.cls, "__next__")
+			if nx ~= nil then
+				local bound = setmetatable({ self = v, fn = nx }, BoundMT)
+				return function()
+					local ok, r = pcall(callValue, bound, {}, nil)
+					if ok then return true, r end
+					if type(r) == "table" and getmetatable(r) == ErrMT and isSubclass(r.exc.cls, ExcClasses.StopIteration) then
+						return false
+					end
+					error(r, 0)
+				end
+			end
+			throw("TypeError", "'" .. v.cls.name .. "' object is not iterable")
+		elseif mt == nil then
+			-- a host table: array -> values, otherwise keys
+			if #v > 0 then
+				local i = 0
+				return function()
+					i = i + 1
+					if v[i] ~= nil then return true, v[i] end
+					return false
+				end
+			end
+			local keys = {}
+			for k in pairs(v) do keys[#keys + 1] = k end
+			local i = 0
+			return function()
+				i = i + 1
+				if i <= #keys then return true, keys[i] end
+				return false
+			end
+		end
+	elseif t == "string" then
+		local chars, i = strChars(v), 0
+		return function()
+			i = i + 1
+			if i <= #chars then return true, chars[i] end
+			return false
+		end
+	end
+	throw("TypeError", "'" .. typeName(v) .. "' object is not iterable")
+end
+
+local function toArray(v)
+	if isList(v) then return v end
+	local out, nextItem = {}, makeIter(v)
+	while true do
+		local ok, item = nextItem()
+		if not ok then break end
+		out[#out + 1] = item
+	end
+	return out
+end
+
+-- ---------------------------------------------------------------------
+--  slices and indexing
+-- ---------------------------------------------------------------------
+local function sliceBounds(n, lo, hi, step)
+	if lo == NONE then lo = nil end
+	if hi == NONE then hi = nil end
+	if step == NONE then step = nil end
+	step = step or 1
+	toInt(step, "slice step")
+	if step == 0 then throw("ValueError", "slice step cannot be zero") end
+	if lo ~= nil then toInt(lo, "slice index") end
+	if hi ~= nil then toInt(hi, "slice index") end
+	if step > 0 then
+		if lo == nil then lo = 0 elseif lo < 0 then lo = mmax(lo + n, 0) else lo = mmin(lo, n) end
+		if hi == nil then hi = n elseif hi < 0 then hi = mmax(hi + n, 0) else hi = mmin(hi, n) end
+	else
+		if lo == nil then lo = n - 1 elseif lo < 0 then lo = mmax(lo + n, -1) else lo = mmin(lo, n - 1) end
+		if hi == nil then hi = -1 elseif hi < 0 then hi = mmax(hi + n, -1) else hi = mmin(hi, n - 1) end
+	end
+	return lo, hi, step
+end
+
+local function sliceArray(arr, n, lo, hi, step)
+	lo, hi, step = sliceBounds(n, lo, hi, step)
+	local out = {}
+	if step > 0 then
+		for i = lo, hi - 1, step do out[#out + 1] = arr[i + 1] end
+	else
+		for i = lo, hi + 1, step do out[#out + 1] = arr[i + 1] end
+	end
+	return out
+end
+
+local function getSlice(obj, lo, hi, step)
+	if type(obj) == "string" then
+		if isAscii(obj) and (step == nil or step == NONE or step == 1) then
+			local l, h = sliceBounds(#obj, lo, hi, 1)
+			return obj:sub(l + 1, h)
+		end
+		local chars = strChars(obj)
+		return table.concat(sliceArray(chars, #chars, lo, hi, step))
+	elseif isList(obj) then
+		return newList(sliceArray(obj, #obj, lo, hi, step))
+	elseif type(obj) == "table" and getmetatable(obj) == RangeMT then
+		local arr = toArray(obj)
+		return newList(sliceArray(arr, #arr, lo, hi, step))
+	end
+	throw("TypeError", "'" .. typeName(obj) .. "' object is not subscriptable")
+end
+
+local function getIndex(obj, idx)
+	local t = type(obj)
+	if t == "string" then
+		toInt(idx, "string indices")
+		if isAscii(obj) then
+			local n = #obj
+			local i = idx < 0 and idx + n or idx
+			if i < 0 or i >= n then throw("IndexError", "string index out of range") end
+			return obj:sub(i + 1, i + 1)
+		end
+		local chars = strChars(obj)
+		local i = idx < 0 and idx + #chars or idx
+		if i < 0 or i >= #chars then throw("IndexError", "string index out of range") end
+		return chars[i + 1]
+	elseif t == "table" then
+		local mt = getmetatable(obj)
+		if mt == ListMT then
+			toInt(idx, "list indices")
+			local n = #obj
+			local i = idx < 0 and idx + n or idx
+			if i < 0 or i >= n then throw("IndexError", "list index out of range") end
+			return obj[i + 1]
+		elseif mt == DictMT then
+			checkHashable(idx)
+			local v = obj.vals[idx]
+			if v == nil then throw("KeyError", repr(idx)) end
+			return v
+		elseif mt == RangeMT then
+			toInt(idx, "range indices")
+			local n = rangeLen(obj)
+			local i = idx < 0 and idx + n or idx
+			if i < 0 or i >= n then throw("IndexError", "range object index out of range") end
+			return obj.start + i * obj.step
+		elseif mt == InstMT then
+			local m = classLookup(obj.cls, "__getitem__")
+			if m ~= nil then return callValue(setmetatable({ self = obj, fn = m }, BoundMT), { idx }, nil) end
+			throw("TypeError", "'" .. obj.cls.name .. "' object is not subscriptable")
+		elseif mt == nil then
+			local key = idx
+			if type(idx) == "number" and obj[idx] == nil then key = idx end
+			local v = obj[key]
+			if v == nil then throw("KeyError", repr(idx)) end
+			return v
+		end
+	elseif t == "userdata" then
+		local ok, v = pcall(function() return obj[idx] end)
+		if ok and v ~= nil then return v end
+		throw("KeyError", repr(idx))
+	end
+	throw("TypeError", "'" .. typeName(obj) .. "' object is not subscriptable")
+end
+
+local toHost
+
+local function setIndex(obj, idx, value)
+	if type(obj) == "table" then
+		local mt = getmetatable(obj)
+		if mt == ListMT then
+			toInt(idx, "list indices")
+			local n = #obj
+			local i = idx < 0 and idx + n or idx
+			if i < 0 or i >= n then throw("IndexError", "list assignment index out of range") end
+			obj[i + 1] = value
+			return
+		elseif mt == DictMT then
+			checkHashable(idx)
+			dictSet(obj, idx, value)
+			return
+		elseif mt == InstMT then
+			local m = classLookup(obj.cls, "__setitem__")
+			if m ~= nil then
+				callValue(setmetatable({ self = obj, fn = m }, BoundMT), { idx, value }, nil)
+				return
+			end
+		elseif mt == nil then
+			obj[toHost(idx)] = toHost(value)
+			return
+		end
+	elseif type(obj) == "userdata" then
+		local ok, err = pcall(function() obj[idx] = toHost(value) end)
+		if ok then return end
+		throw("RuntimeError", tostring(err))
+	end
+	throw("TypeError", "'" .. typeName(obj) .. "' object does not support item assignment")
+end
+
+local function contains(container, item)
+	local t = type(container)
+	if t == "string" then
+		if type(item) ~= "string" then throw("TypeError", "'in <string>' requires string as left operand") end
+		return container:find(item, 1, true) ~= nil
+	elseif t == "table" then
+		local mt = getmetatable(container)
+		if mt == ListMT then
+			for i = 1, #container do
+				if eq(container[i], item) then return true end
+			end
+			return false
+		elseif mt == DictMT then
+			return item ~= nil and container.vals[item] ~= nil
+		elseif mt == RangeMT then
+			if type(item) ~= "number" then return false end
+			local n = rangeLen(container)
+			if item ~= floor(item) then return false end
+			local k = (item - container.start) / container.step
+			return k >= 0 and k < n and k == floor(k)
+		elseif mt == InstMT then
+			local m = classLookup(container.cls, "__contains__")
+			if m ~= nil then return truthy(callValue(setmetatable({ self = container, fn = m }, BoundMT), { item }, nil)) end
+		elseif mt == nil then
+			if rawget(container, item) ~= nil then return true end
+			for i = 1, #container do
+				if container[i] == item then return true end
+			end
+			return false
+		end
+	end
+	throw("TypeError", "argument of type '" .. typeName(container) .. "' is not iterable")
+end
+
+local function lengthOf(v)
+	local t = type(v)
+	if t == "string" then return strLen(v) end
+	if t == "table" then
+		local mt = getmetatable(v)
+		if mt == ListMT then return #v end
+		if mt == DictMT then return #v.keys end
+		if mt == RangeMT then return rangeLen(v) end
+		if mt == InstMT then
+			local m = classLookup(v.cls, "__len__")
+			if m ~= nil then return callValue(setmetatable({ self = v, fn = m }, BoundMT), {}, nil) end
+		elseif mt == nil then
+			if #v > 0 then return #v end
+			local n = 0
+			for _ in pairs(v) do n = n + 1 end
+			return n
+		end
+	end
+	throw("TypeError", "object of type '" .. typeName(v) .. "' has no len()")
+end
+
+-- =====================================================================
+--  FORMATTING  (f-strings, str.format, the % operator)
+-- =====================================================================
+local function builtin(name, fn)
+	return setmetatable({ name = name, fn = fn }, BuiltinMT)
+end
+
+local function cleanErr(s)
+	s = tostring(s)
+	s = s:gsub("^[^\n]-:%d+: ", "")
+	return s
+end
+
+local function addThousands(s)
+	local sign, digits, rest = s:match("^([%+%- ]?)(%d+)(.*)$")
+	if not digits then return s end
+	local out = digits:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+	if out:sub(1, 1) == "," then out = out:sub(2) end
+	return sign .. out .. rest
+end
+
+local function toBinary(n)
+	if n == 0 then return "0" end
+	local bits, neg = {}, n < 0
+	if neg then n = -n end
+	while n > 0 do
+		bits[#bits + 1] = tostring(n % 2)
+		n = floor(n / 2)
+	end
+	return (neg and "-" or "") .. table.concat(bits):reverse()
+end
+
+local function formatSpec(v, spec)
+	if spec == nil or spec == "" then return str(v) end
+	local fill, align, rest = " ", nil, spec
+	if #spec >= 2 and spec:sub(2, 2):match("[<>^=]") then
+		fill, align, rest = spec:sub(1, 1), spec:sub(2, 2), spec:sub(3)
+	elseif spec:sub(1, 1):match("[<>^=]") then
+		align, rest = spec:sub(1, 1), spec:sub(2)
+	end
+	local sign, zero, width, comma, prec, ty = rest:match("^([%+%- ]?)(0?)(%d*)(,?)(%.?%d*)([%a%%]?)$")
+	if not sign then throw("ValueError", "Invalid format specifier '" .. spec .. "'") end
+	local precision = (prec ~= "" and prec ~= ".") and tonumber(prec:sub(2)) or nil
+	local isNum = type(v) == "number"
+	local body
+	if ty == "d" or ty == "n" then
+		if not isNum or v ~= floor(v) then throw("ValueError", "Unknown format code 'd' for object of type '" .. typeName(v) .. "'") end
+		body = string.format("%d", v)
+	elseif ty == "f" or ty == "F" or ty == "e" or ty == "E" or ty == "g" or ty == "G" then
+		if not isNum then throw("ValueError", "Unknown format code '" .. ty .. "' for object of type '" .. typeName(v) .. "'") end
+		body = string.format("%." .. (precision or 6) .. ty, v)
+	elseif ty == "x" or ty == "X" or ty == "o" then
+		if not isNum or v ~= floor(v) then throw("ValueError", "Unknown format code '" .. ty .. "'") end
+		body = string.format("%" .. ty, v)
+	elseif ty == "b" then
+		if not isNum or v ~= floor(v) then throw("ValueError", "Unknown format code 'b'") end
+		body = toBinary(v)
+	elseif ty == "%" then
+		if not isNum then throw("ValueError", "Unknown format code '%'") end
+		body = string.format("%." .. (precision or 6) .. "f", v * 100) .. "%"
+	elseif isNum then
+		body = precision and string.format("%." .. precision .. "g", v) or fmtNumber(v)
+	else
+		body = str(v)
+		if precision then body = table.concat(strChars(body), "", 1, mmin(precision, strLen(body))) end
+	end
+	if isNum then
+		if sign == "+" and v >= 0 then body = "+" .. body elseif sign == " " and v >= 0 then body = " " .. body end
+		if comma == "," then body = addThousands(body) end
+	end
+	local w = tonumber(width)
+	if w and w > strLen(body) then
+		local pad = w - strLen(body)
+		if zero == "0" and not align then fill, align = "0", "=" end
+		align = align or (isNum and ">" or "<")
+		if align == "<" then
+			body = body .. string.rep(fill, pad)
+		elseif align == ">" then
+			body = string.rep(fill, pad) .. body
+		elseif align == "^" then
+			local left = floor(pad / 2)
+			body = string.rep(fill, left) .. body .. string.rep(fill, pad - left)
+		else -- "=": padding goes between the sign and the digits
+			local sg, digits = body:match("^([%+%- ]?)(.*)$")
+			body = sg .. string.rep(fill, pad) .. digits
+		end
+	end
+	return body
+end
+
+local function formatString(fmt, args, kw)
+	local out, i, n, auto = {}, 1, #fmt, 0
+	while i <= n do
+		local c = fmt:sub(i, i)
+		if c == "{" and fmt:sub(i + 1, i + 1) == "{" then
+			out[#out + 1] = "{"
+			i = i + 2
+		elseif c == "}" and fmt:sub(i + 1, i + 1) == "}" then
+			out[#out + 1] = "}"
+			i = i + 2
+		elseif c == "{" then
+			local j = fmt:find("}", i, true)
+			if not j then throw("ValueError", "Single '{' encountered in format string") end
+			local field = fmt:sub(i + 1, j - 1)
+			local name, spec = field, ""
+			local colon = field:find(":", 1, true)
+			if colon then name, spec = field:sub(1, colon - 1), field:sub(colon + 1) end
+			local conv = name:match("!([rs])$")
+			if conv then name = name:sub(1, -3) end
+			local value
+			if name == "" then
+				auto = auto + 1
+				value = args[auto]
+				if value == nil then throw("IndexError", "Replacement index " .. (auto - 1) .. " out of range for positional args tuple") end
+			elseif name:match("^%d+$") then
+				value = args[tonumber(name) + 1]
+				if value == nil then throw("IndexError", "Replacement index " .. name .. " out of range for positional args tuple") end
+			else
+				value = kw and kw[name]
+				if value == nil then throw("KeyError", repr(name)) end
+			end
+			if conv == "r" then value = repr(value) elseif conv == "s" then value = str(value) end
+			out[#out + 1] = formatSpec(value, spec)
+			i = j + 1
+		else
+			out[#out + 1] = c
+			i = i + 1
+		end
+	end
+	return table.concat(out)
+end
+
+local function formatPercent(fmt, arg)
+	local args
+	if isList(arg) then args = arg else args = { arg } end
+	local idx = 0
+	local result = fmt:gsub("%%([%-%+ #0]*%d*%.?%d*)([diouxXeEfgGcrs%%])", function(flags, conv)
+		if conv == "%" then return "%" end
+		idx = idx + 1
+		local v = args[idx]
+		if v == nil then throw("TypeError", "not enough arguments for format string") end
+		if conv == "s" then
+			return string.format("%" .. flags .. "s", str(v))
+		elseif conv == "r" then
+			return string.format("%" .. flags .. "s", repr(v))
+		elseif conv == "c" then
+			return type(v) == "number" and utf8.char(v) or str(v)
+		end
+		if type(v) ~= "number" then throw("TypeError", "%" .. conv .. " format: a real number is required, not " .. typeName(v)) end
+		if conv == "d" or conv == "i" or conv == "u" then
+			return string.format("%" .. flags .. "d", v >= 0 and floor(v) or -floor(-v))
+		elseif conv == "x" or conv == "X" or conv == "o" then
+			return string.format("%" .. flags .. conv, floor(v))
+		end
+		return string.format("%" .. flags .. conv, v)
+	end)
+	return result
+end
+
+-- =====================================================================
+--  STABLE SORT
+-- =====================================================================
+local function sortItems(items, keys, reverse)
+	local n = #items
+	local idx = {}
+	for i = 1, n do idx[i] = i end
+	local function less(a, b)
+		if reverse then return lessThan(b, a) end
+		return lessThan(a, b)
+	end
+	local tmp = {}
+	local function sortRange(lo, hi)
+		if hi <= lo then return end
+		local mid = floor((lo + hi) / 2)
+		sortRange(lo, mid)
+		sortRange(mid + 1, hi)
+		local i, j, k = lo, mid + 1, lo
+		while i <= mid and j <= hi do
+			if less(keys[idx[j]], keys[idx[i]]) then
+				tmp[k] = idx[j]
+				j = j + 1
+			else
+				tmp[k] = idx[i]
+				i = i + 1
+			end
+			k = k + 1
+		end
+		while i <= mid do
+			tmp[k] = idx[i]
+			i = i + 1
+			k = k + 1
+		end
+		while j <= hi do
+			tmp[k] = idx[j]
+			j = j + 1
+			k = k + 1
+		end
+		for x = lo, hi do idx[x] = tmp[x] end
+	end
+	sortRange(1, n)
+	local out = {}
+	for i = 1, n do out[i] = items[idx[i]] end
+	return out
+end
+
+local function sortWithKey(arr, keyFn, reverse)
+	local keys = {}
+	if keyFn ~= nil and keyFn ~= NONE then
+		for i = 1, #arr do keys[i] = callValue(keyFn, { arr[i] }, nil) end
+	else
+		for i = 1, #arr do keys[i] = arr[i] end
+	end
+	return sortItems(arr, keys, reverse)
+end
+
+-- =====================================================================
+--  METHODS of str, list and dict
+-- =====================================================================
+local WHITESPACE = { [" "] = true, ["\t"] = true, ["\n"] = true, ["\r"] = true, ["\f"] = true, ["\v"] = true }
+
+local function needString(v, what)
+	if type(v) ~= "string" then throw("TypeError", (what or "argument") .. " must be str, not " .. typeName(v)) end
+	return v
+end
+
+local function stripWith(s, charsArg, left, right)
+	local set = WHITESPACE
+	if charsArg ~= nil and charsArg ~= NONE then
+		set = {}
+		for _, ch in ipairs(strChars(needString(charsArg, "strip arg"))) do set[ch] = true end
+	end
+	local arr = strChars(s)
+	local i, j = 1, #arr
+	if left then
+		while i <= j and set[arr[i]] do i = i + 1 end
+	end
+	if right then
+		while j >= i and set[arr[j]] do j = j - 1 end
+	end
+	return table.concat(arr, "", i, j)
+end
+
+local function plainFind(s, sub, init)
+	return s:find(sub, init, true)
+end
+
+local STRING_METHODS = {}
+
+STRING_METHODS.upper = function(s) return s:upper() end
+STRING_METHODS.lower = function(s) return s:lower() end
+STRING_METHODS.strip = function(s, args) return stripWith(s, args[1], true, true) end
+STRING_METHODS.lstrip = function(s, args) return stripWith(s, args[1], true, false) end
+STRING_METHODS.rstrip = function(s, args) return stripWith(s, args[1], false, true) end
+
+STRING_METHODS.split = function(s, args, kw)
+	local sep = args[1]
+	if sep == nil then sep = kw.sep end
+	local maxsplit = args[2]
+	if maxsplit == nil then maxsplit = kw.maxsplit end
+	if maxsplit == nil or maxsplit == NONE then maxsplit = -1 end
+	local out = newList()
+	if sep == nil or sep == NONE then
+		local pos, n = 1, #s
+		while true do
+			local a, b = s:find("%S+", pos)
+			if not a then break end
+			if maxsplit >= 0 and #out >= maxsplit then
+				out[#out + 1] = s:sub(a):gsub("%s+$", "")
+				break
+			end
+			out[#out + 1] = s:sub(a, b)
+			pos = b + 1
+		end
+		return out
+	end
+	needString(sep, "sep")
+	if sep == "" then throw("ValueError", "empty separator") end
+	local pos = 1
+	while true do
+		if maxsplit >= 0 and #out >= maxsplit then
+			out[#out + 1] = s:sub(pos)
+			break
+		end
+		local a, b = plainFind(s, sep, pos)
+		if not a then
+			out[#out + 1] = s:sub(pos)
+			break
+		end
+		out[#out + 1] = s:sub(pos, a - 1)
+		pos = b + 1
+	end
+	return out
+end
+
+STRING_METHODS.splitlines = function(s)
+	local out = newList()
+	if s == "" then return out end
+	for line in (s .. "\n"):gmatch("(.-)\r?\n") do out[#out + 1] = line end
+	if s:sub(-1) == "\n" then out[#out] = nil end
+	return out
+end
+
+STRING_METHODS.join = function(sep, args)
+	local arr = toArray(args[1])
+	local parts = {}
+	for i = 1, #arr do
+		if type(arr[i]) ~= "string" then
+			throw("TypeError", "sequence item " .. (i - 1) .. ": expected str instance, " .. typeName(arr[i]) .. " found")
+		end
+		parts[i] = arr[i]
+	end
+	return table.concat(parts, sep)
+end
+
+STRING_METHODS.replace = function(s, args)
+	local old, new = needString(args[1], "replace() argument 1"), needString(args[2], "replace() argument 2")
+	local count = args[3] or -1
+	if old == "" then return s end
+	local out, pos, done = {}, 1, 0
+	while true do
+		if count >= 0 and done >= count then break end
+		local a, b = plainFind(s, old, pos)
+		if not a then break end
+		out[#out + 1] = s:sub(pos, a - 1)
+		out[#out + 1] = new
+		pos = b + 1
+		done = done + 1
+	end
+	out[#out + 1] = s:sub(pos)
+	return table.concat(out)
+end
+
+local function prefixTest(s, arg, atEnd)
+	local list = isList(arg) and arg or { arg }
+	for _, p in ipairs(list) do
+		needString(p, "prefix/suffix")
+		if atEnd then
+			if p == "" or s:sub(-#p) == p then return true end
+		else
+			if s:sub(1, #p) == p then return true end
+		end
+	end
+	return false
+end
+STRING_METHODS.startswith = function(s, args) return prefixTest(s, args[1], false) end
+STRING_METHODS.endswith = function(s, args) return prefixTest(s, args[1], true) end
+
+STRING_METHODS.find = function(s, args)
+	local sub = needString(args[1], "find() argument")
+	local startChar = args[2] or 0
+	local a = plainFind(s, sub, startChar + 1)
+	if not a then return -1 end
+	return byteToChar(s, a)
+end
+STRING_METHODS.rfind = function(s, args)
+	local sub = needString(args[1], "rfind() argument")
+	local last = nil
+	local pos = 1
+	while true do
+		local a = plainFind(s, sub, pos)
+		if not a then break end
+		last = a
+		pos = a + 1
+	end
+	if not last then return -1 end
+	return byteToChar(s, last)
+end
+STRING_METHODS.index = function(s, args)
+	local r = STRING_METHODS.find(s, args)
+	if r == -1 then throw("ValueError", "substring not found") end
+	return r
+end
+STRING_METHODS.count = function(s, args)
+	local sub = needString(args[1], "count() argument")
+	if sub == "" then return strLen(s) + 1 end
+	local n, pos = 0, 1
+	while true do
+		local a, b = plainFind(s, sub, pos)
+		if not a then break end
+		n = n + 1
+		pos = b + 1
+	end
+	return n
+end
+
+STRING_METHODS.isdigit = function(s) return s ~= "" and not s:find("%D") end
+STRING_METHODS.isalpha = function(s) return s ~= "" and not s:find("[^%a]") end
+STRING_METHODS.isalnum = function(s) return s ~= "" and not s:find("[^%w]") end
+STRING_METHODS.isspace = function(s) return s ~= "" and not s:find("%S") end
+STRING_METHODS.isupper = function(s) return s:find("%a") ~= nil and not s:find("%l") end
+STRING_METHODS.islower = function(s) return s:find("%a") ~= nil and not s:find("%u") end
+STRING_METHODS.title = function(s)
+	return (s:gsub("(%a)([%w']*)", function(a, b) return a:upper() .. b:lower() end))
+end
+STRING_METHODS.capitalize = function(s)
+	return s:sub(1, 1):upper() .. s:sub(2):lower()
+end
+STRING_METHODS.zfill = function(s, args)
+	local w = toInt(args[1], "width")
+	if #s >= w then return s end
+	local sign = s:match("^[%+%-]") or ""
+	return sign .. string.rep("0", w - #s) .. s:sub(#sign + 1)
+end
+local function justify(s, args, mode)
+	local w = toInt(args[1], "width")
+	local fill = args[2] or " "
+	local pad = w - strLen(s)
+	if pad <= 0 then return s end
+	if mode == "l" then return s .. string.rep(fill, pad) end
+	if mode == "r" then return string.rep(fill, pad) .. s end
+	local left = floor(pad / 2)
+	return string.rep(fill, left) .. s .. string.rep(fill, pad - left)
+end
+STRING_METHODS.ljust = function(s, args) return justify(s, args, "l") end
+STRING_METHODS.rjust = function(s, args) return justify(s, args, "r") end
+STRING_METHODS.center = function(s, args) return justify(s, args, "c") end
+STRING_METHODS.format = function(s, args, kw) return formatString(s, args, kw) end
+
+local LIST_METHODS = {}
+LIST_METHODS.append = function(l, args)
+	l[#l + 1] = args[1]
+	return NONE
+end
+LIST_METHODS.extend = function(l, args)
+	local items = toArray(args[1])
+	local copy = { unpack(items) }
+	for i = 1, #copy do l[#l + 1] = copy[i] end
+	return NONE
+end
+LIST_METHODS.insert = function(l, args)
+	local i = toInt(args[1], "index")
+	local n = #l
+	if i < 0 then i = mmax(i + n, 0) end
+	if i > n then i = n end
+	table.insert(l, i + 1, args[2])
+	return NONE
+end
+LIST_METHODS.remove = function(l, args)
+	for i = 1, #l do
+		if eq(l[i], args[1]) then
+			table.remove(l, i)
+			return NONE
+		end
+	end
+	throw("ValueError", "list.remove(x): x not in list")
+end
+LIST_METHODS.pop = function(l, args)
+	local n = #l
+	if n == 0 then throw("IndexError", "pop from empty list") end
+	local i = args[1]
+	if i == nil then return table.remove(l, n) end
+	toInt(i, "index")
+	if i < 0 then i = i + n end
+	if i < 0 or i >= n then throw("IndexError", "pop index out of range") end
+	return table.remove(l, i + 1)
+end
+LIST_METHODS.index = function(l, args)
+	for i = 1, #l do
+		if eq(l[i], args[1]) then return i - 1 end
+	end
+	throw("ValueError", repr(args[1]) .. " is not in list")
+end
+LIST_METHODS.count = function(l, args)
+	local n = 0
+	for i = 1, #l do
+		if eq(l[i], args[1]) then n = n + 1 end
+	end
+	return n
+end
+LIST_METHODS.sort = function(l, args, kw)
+	local sorted = sortWithKey(l, kw.key, truthy(kw.reverse or false))
+	for i = 1, #sorted do l[i] = sorted[i] end
+	return NONE
+end
+LIST_METHODS.reverse = function(l)
+	local n = #l
+	for i = 1, floor(n / 2) do l[i], l[n - i + 1] = l[n - i + 1], l[i] end
+	return NONE
+end
+LIST_METHODS.copy = function(l) return newList({ unpack(l) }) end
+LIST_METHODS.clear = function(l)
+	for i = #l, 1, -1 do l[i] = nil end
+	return NONE
+end
+
+local DICT_METHODS = {}
+DICT_METHODS.get = function(d, args)
+	checkHashable(args[1])
+	local v = d.vals[args[1]]
+	if v == nil then return args[2] == nil and NONE or args[2] end
+	return v
+end
+DICT_METHODS.keys = function(d) return newList({ unpack(d.keys) }) end
+DICT_METHODS.values = function(d)
+	local out = newList()
+	for i, k in ipairs(d.keys) do out[i] = d.vals[k] end
+	return out
+end
+DICT_METHODS.items = function(d)
+	local out = newList()
+	for i, k in ipairs(d.keys) do out[i] = newList({ k, d.vals[k] }) end
+	return out
+end
+DICT_METHODS.pop = function(d, args)
+	checkHashable(args[1])
+	local v = d.vals[args[1]]
+	if v == nil then
+		if args[2] ~= nil then return args[2] end
+		throw("KeyError", repr(args[1]))
+	end
+	dictDel(d, args[1])
+	return v
+end
+DICT_METHODS.update = function(d, args, kw)
+	local src = args[1]
+	if src ~= nil then
+		if isDict(src) then
+			for _, k in ipairs({ unpack(src.keys) }) do dictSet(d, k, src.vals[k]) end
+		else
+			for _, pair in ipairs(toArray(src)) do
+				local p = toArray(pair)
+				if #p ~= 2 then throw("ValueError", "dictionary update sequence element has wrong length") end
+				checkHashable(p[1])
+				dictSet(d, p[1], p[2])
+			end
+		end
+	end
+	local names = {}
+	for k in pairs(kw) do names[#names + 1] = k end
+	table.sort(names)
+	for _, k in ipairs(names) do dictSet(d, k, kw[k]) end
+	return NONE
+end
+DICT_METHODS.setdefault = function(d, args)
+	checkHashable(args[1])
+	local v = d.vals[args[1]]
+	if v == nil then
+		v = args[2] == nil and NONE or args[2]
+		dictSet(d, args[1], v)
+	end
+	return v
+end
+DICT_METHODS.copy = function(d)
+	local out = newDict()
+	for _, k in ipairs(d.keys) do dictSet(out, k, d.vals[k]) end
+	return out
+end
+DICT_METHODS.clear = function(d)
+	d.keys, d.vals = {}, {}
+	return NONE
+end
+
+-- =====================================================================
+--  CALLING, ATTRIBUTES, HOST CONVERSION
+-- =====================================================================
+local eval, execBlock, assignTarget
+local BUILTINS = {}
+local EMPTY = {}
+local wrapCallable
+
+toHost = function(v)
+	if v == NONE then return nil end
+	if type(v) == "table" then
+		local mt = getmetatable(v)
+		if mt == ListMT then
+			local out = {}
+			for i = 1, #v do out[i] = toHost(v[i]) end
+			return out
+		elseif mt == DictMT then
+			local out = {}
+			for _, k in ipairs(v.keys) do out[k] = toHost(v.vals[k]) end
+			return out
+		elseif mt == FuncMT or mt == BuiltinMT or mt == BoundMT or mt == ClassMT then
+			return wrapCallable(v)
+		elseif mt == RangeMT then
+			return toHost(newList(toArray(v)))
+		end
+	end
+	return v
+end
+
+local function fromHost(v)
+	if v == nil then return NONE end
+	return v
+end
+
+local function formatError(err)
+	if type(err) == "table" and getmetatable(err) == ErrMT then
+		if err.stop then return "Stopped." end
+		local inst = err.exc
+		local msg = excMessage(inst)
+		local text = inst.cls.name .. (msg ~= "" and (": " .. msg) or "")
+		if err.line and err.line > 0 then text = "Line " .. err.line .. ": " .. text end
+		return text
+	end
+	return "InternalError: " .. cleanErr(err)
+end
+
+-- an Aether function handed to the host (ui.button, task.spawn ...) becomes a normal Lua function
+wrapCallable = function(f)
+	return function(...)
+		local n = select("#", ...)
+		local a = {}
+		for i = 1, n do
+			local v = select(i, ...)
+			if v == nil then a[i] = NONE else a[i] = v end
+		end
+		local savedDepth = depth
+		local ok, res = pcall(callValue, f, a, nil)
+		depth = savedDepth
+		if not ok then
+			if HOST and HOST.error then HOST.error(formatError(res)) end
+			return nil
+		end
+		return toHost(res)
+	end
+end
+
+local function callHost(fn, args, kw)
+	local n = #args
+	local conv = {}
+	for i = 1, n do conv[i] = toHost(args[i]) end
+	local res = table.pack(pcall(fn, unpack(conv, 1, n)))
+	if not res[1] then
+		local err = res[2]
+		if type(err) == "table" and getmetatable(err) == ErrMT then error(err, 0) end
+		throw("RuntimeError", cleanErr(err))
+	end
+	if res.n == 1 then return NONE end
+	if res.n == 2 then return fromHost(res[2]) end
+	local out = newList()
+	for i = 2, res.n do out[#out + 1] = fromHost(res[i]) end
+	return out
+end
+
+local function bindMethod(inst, fn)
+	return setmetatable({ self = inst, fn = fn }, BoundMT)
+end
+
+local function instantiate(cls, args, kw)
+	local inst = setmetatable({ cls = cls, attrs = {} }, InstMT)
+	local init = classLookup(cls, "__init__")
+	if init ~= nil then
+		callValue(bindMethod(inst, init), args, kw)
+	elseif #args > 0 or (kw and next(kw) ~= nil) then
+		throw("TypeError", cls.name .. "() takes no arguments")
+	end
+	return inst
+end
+
+local function annMatches(v, ann, scope)
+	if ann.t == "Index" then ann = ann.obj end
+	if ann.t ~= "Name" then return true end
+	local nm = ann.name
+	local tn = typeName(v)
+	if nm == "int" then return type(v) == "number" and v == floor(v)
+	elseif nm == "float" then return type(v) == "number"
+	elseif nm == "str" or nm == "bool" or nm == "list" or nm == "dict" then return tn == nm
+	elseif nm == "any" or nm == "object" or nm == "Any" then return true
+	end
+	if type(v) == "table" and getmetatable(v) == InstMT then
+		local function walk(c)
+			if c.name == nm then return true end
+			for _, b in ipairs(c.bases or {}) do
+				if walk(b) then return true end
+			end
+			return false
+		end
+		return walk(v.cls)
+	end
+	local ok, c = pcall(eval, ann, scope)
+	if ok and type(c) == "table" and getmetatable(c) == ClassMT then return false end
+	return true
+end
+
+local function checkAnn(v, ann, scope, what)
+	if ann and not annMatches(v, ann, scope) then
+		local want = ann.t == "Index" and ann.obj.name or ann.name
+		throw("TypeError", what .. " must be " .. tostring(want) .. ", got " .. typeName(v))
+	end
+end
+
+local function callFunction(fn, args, kw)
+	depth = depth + 1
+	if depth > MAX_DEPTH then throw("RecursionError", "maximum recursion depth exceeded") end
+	local scope = { vars = {}, parent = fn.closure }
+	local vars = scope.vars
+	local normal = fn.normal
+	local nargs = #args
+	local used = nil
+	for i = 1, #normal do
+		local pname = normal[i].name
+		local v = args[i]
+		if v == nil and kw then
+			v = kw[pname]
+			if v ~= nil then
+				used = used or {}
+				used[pname] = true
+			end
+		end
+		if v == nil then
+			v = fn.defaults[pname]
+			if v == nil then
+				throw("TypeError", fn.name .. "() missing required argument: '" .. pname .. "'")
+			end
+		end
+		if normal[i].ann then checkAnn(v, normal[i].ann, fn.closure, "argument '" .. pname .. "' of " .. fn.name .. "()") end
+		vars[pname] = v
+	end
+	if nargs > #normal then
+		if fn.starName then
+			local rest = newList()
+			for i = #normal + 1, nargs do rest[#rest + 1] = args[i] end
+			vars[fn.starName] = rest
+		else
+			throw("TypeError", fn.name .. "() takes " .. #normal .. " positional argument" .. (#normal == 1 and "" or "s") .. " but " .. nargs .. " were given")
+		end
+	elseif fn.starName then
+		vars[fn.starName] = newList()
+	end
+	if kw then
+		local extra = nil
+		for k, v in pairs(kw) do
+			if not (used and used[k]) then
+				if fn.paramSet[k] then
+					throw("TypeError", fn.name .. "() got multiple values for argument '" .. k .. "'")
+				elseif fn.dstarName then
+					extra = extra or {}
+					extra[#extra + 1] = k
+				else
+					throw("TypeError", fn.name .. "() got an unexpected keyword argument '" .. k .. "'")
+				end
+			end
+		end
+		if fn.dstarName then
+			local d = newDict()
+			if extra then
+				table.sort(extra)
+				for _, k in ipairs(extra) do dictSet(d, k, kw[k]) end
+			end
+			vars[fn.dstarName] = d
+		end
+	elseif fn.dstarName then
+		vars[fn.dstarName] = newDict()
+	end
+	if fn.cls then
+		scope.fnCls = fn.cls
+		if normal[1] then scope.selfv = vars[normal[1].name] end
+	end
+	local result = NONE
+	if fn.isLambda then
+		result = eval(fn.body, scope)
+	else
+		local sig, val = execBlock(fn.body, scope)
+		if sig == "return" then result = val end
+		if fn.ret then checkAnn(result, fn.ret, fn.closure, "return value of " .. fn.name .. "()") end
+	end
+	depth = depth - 1
+	return result
+end
+
+callValue = function(fn, args, kw)
+	local t = type(fn)
+	if t == "table" then
+		local mt = getmetatable(fn)
+		if mt == FuncMT then
+			return callFunction(fn, args, kw)
+		elseif mt == BuiltinMT then
+			return fn.fn(args, kw or EMPTY)
+		elseif mt == BoundMT then
+			local a = { fn.self }
+			for i = 1, #args do a[i + 1] = args[i] end
+			return callValue(fn.fn, a, kw)
+		elseif mt == ClassMT then
+			return instantiate(fn, args, kw)
+		elseif mt == InstMT then
+			local m = classLookup(fn.cls, "__call__")
+			if m ~= nil then return callValue(bindMethod(fn, m), args, kw) end
+		end
+	elseif t == "function" then
+		return callHost(fn, args, kw)
+	end
+	throw("TypeError", "'" .. typeName(fn) .. "' object is not callable")
+end
+
+local function makeFunction(name, params, body, closure, evalScope, isLambda, ret)
+	local fn = setmetatable({ name = name, ret = ret, body = body, closure = closure, isLambda = isLambda,
+		normal = {}, defaults = {}, paramSet = {} }, FuncMT)
+	for _, p in ipairs(params) do
+		if p.kind == "star" then
+			fn.starName = p.name
+		elseif p.kind == "dstar" then
+			fn.dstarName = p.name
+		else
+			fn.normal[#fn.normal + 1] = p
+			fn.paramSet[p.name] = true
+			if p.default then fn.defaults[p.name] = eval(p.default, evalScope) end
+		end
+	end
+	return fn
+end
+
+-- ---------------------------------------------------------------------
+--  attributes
+-- ---------------------------------------------------------------------
+local function methodOf(obj, table_, name)
+	local m = table_[name]
+	if m then
+		return builtin(name, function(args, kw) return m(obj, args, kw or EMPTY) end)
+	end
+	return nil
+end
+
+getattr = function(obj, name)
+	local t = type(obj)
+	if t == "string" then
+		local m = methodOf(obj, STRING_METHODS, name)
+		if m then return m end
+		throw("AttributeError", "'str' object has no attribute '" .. name .. "'")
+	elseif t == "table" then
+		local mt = getmetatable(obj)
+		if mt == ListMT then
+			local m = methodOf(obj, LIST_METHODS, name)
+			if m then return m end
+		elseif mt == DictMT then
+			local m = methodOf(obj, DICT_METHODS, name)
+			if m then return m end
+		elseif mt == InstMT then
+			local v = obj.attrs[name]
+			if v ~= nil then return v end
+			if name == "__class__" then return obj.cls end
+			local cv = classLookup(obj.cls, name)
+			if cv ~= nil then
+				if type(cv) == "table" then
+					local cmt = getmetatable(cv)
+					if cmt == FuncMT or cmt == BuiltinMT then return bindMethod(obj, cv) end
+				end
+				return cv
+			end
+			throw("AttributeError", "'" .. obj.cls.name .. "' object has no attribute '" .. name .. "'")
+		elseif mt == ClassMT then
+			if name == "__name__" then return obj.name end
+			local cv = classLookup(obj, name)
+			if cv ~= nil then return cv end
+			throw("AttributeError", "type object '" .. obj.name .. "' has no attribute '" .. name .. "'")
+		elseif mt == SuperMT then
+			for _, b in ipairs(obj.cls.bases) do
+				local cv = classLookup(b, name)
+				if cv ~= nil then
+					if type(cv) == "table" and (getmetatable(cv) == FuncMT or getmetatable(cv) == BuiltinMT) then
+						return bindMethod(obj.inst, cv)
+					end
+					return cv
+				end
+			end
+			if name == "__init__" then return builtin("__init__", function() return NONE end) end
+			throw("AttributeError", "'super' object has no attribute '" .. name .. "'")
+		elseif mt == BuiltinMT then
+			if name == "__name__" then return obj.typeName or obj.name end
+		elseif mt == FuncMT then
+			if name == "__name__" then return obj.name end
+		elseif mt == RangeMT then
+			if name == "start" or name == "stop" or name == "step" then return obj[name] end
+		elseif mt == nil then
+			local v = obj[name]
+			if v ~= nil then return v end
+			throw("AttributeError", "object has no attribute '" .. name .. "'")
+		end
+	elseif t == "userdata" then
+		local ok, v = pcall(function() return obj[name] end)
+		if not ok then throw("AttributeError", cleanErr(v)) end
+		if v == nil then return NONE end
+		if type(v) == "function" then
+			return function(...) return v(obj, ...) end
+		end
+		return v
+	end
+	throw("AttributeError", "'" .. typeName(obj) .. "' object has no attribute '" .. name .. "'")
+end
+
+local function setattr(obj, name, value)
+	local t = type(obj)
+	if t == "table" then
+		local mt = getmetatable(obj)
+		if mt == InstMT then
+			obj.attrs[name] = value
+			return
+		elseif mt == ClassMT then
+			obj.attrs[name] = value
+			return
+		elseif mt == nil then
+			obj[name] = toHost(value)
+			return
+		end
+	elseif t == "userdata" then
+		local ok, err = pcall(function() obj[name] = toHost(value) end)
+		if not ok then throw("AttributeError", cleanErr(err)) end
+		return
+	end
+	throw("AttributeError", "'" .. typeName(obj) .. "' object attribute '" .. name .. "' is read-only")
+end
+
+-- =====================================================================
+--  OPERATORS
+-- =====================================================================
+local DUNDER = { ["+"] = "__add__", ["-"] = "__sub__", ["*"] = "__mul__", ["/"] = "__truediv__",
+	["//"] = "__floordiv__", ["%"] = "__mod__", ["**"] = "__pow__" }
+
+local function binop(op, a, b)
+	local ta, tb = type(a), type(b)
+	if ta == "number" and tb == "number" then
+		if op == "+" then return a + b end
+		if op == "-" then return a - b end
+		if op == "*" then return a * b end
+		if op == "/" then
+			if b == 0 then throw("ZeroDivisionError", "division by zero") end
+			return a / b
+		end
+		if op == "//" then
+			if b == 0 then throw("ZeroDivisionError", "integer division or modulo by zero") end
+			return floor(a / b)
+		end
+		if op == "%" then
+			if b == 0 then throw("ZeroDivisionError", "integer division or modulo by zero") end
+			return a - floor(a / b) * b
+		end
+		if op == "**" then return a ^ b end
+	end
+	if op == "+" then
+		if ta == "string" and tb == "string" then return a .. b end
+		if isList(a) and isList(b) then
+			local out = newList()
+			for i = 1, #a do out[#out + 1] = a[i] end
+			for i = 1, #b do out[#out + 1] = b[i] end
+			return out
+		end
+	elseif op == "*" then
+		if ta == "string" and tb == "number" then return string.rep(a, mmax(0, floor(b))) end
+		if ta == "number" and tb == "string" then return string.rep(b, mmax(0, floor(a))) end
+		if isList(a) and tb == "number" then
+			local out = newList()
+			for _ = 1, mmax(0, floor(b)) do
+				for i = 1, #a do out[#out + 1] = a[i] end
+			end
+			return out
+		end
+		if ta == "number" and isList(b) then return binop("*", b, a) end
+	elseif op == "%" then
+		if ta == "string" then return formatPercent(a, b) end
+	end
+	if ta == "table" and getmetatable(a) == InstMT then
+		local m = classLookup(a.cls, DUNDER[op])
+		if m ~= nil then return callValue(bindMethod(a, m), { b }, nil) end
+	end
+	-- host values with arithmetic (Vector3, UDim2 ...)
+	local ok, r = pcall(function()
+		if op == "+" then return a + b end
+		if op == "-" then return a - b end
+		if op == "*" then return a * b end
+		if op == "/" then return a / b end
+		if op == "%" then return a % b end
+		if op == "**" then return a ^ b end
+		return nil
+	end)
+	if ok and r ~= nil then return r end
+	throw("TypeError", "unsupported operand type(s) for " .. op .. ": '" .. typeName(a) .. "' and '" .. typeName(b) .. "'")
+end
+
+local function compareOp(op, a, b)
+	if op == "==" then return eq(a, b) end
+	if op == "!=" then return not eq(a, b) end
+	if op == "<" then return lessThan(a, b) end
+	if op == ">" then return lessThan(b, a) end
+	if op == "<=" then return not lessThan(b, a) end
+	if op == ">=" then return not lessThan(a, b) end
+	if op == "in" then return contains(b, a) end
+	if op == "not in" then return not contains(b, a) end
+	if op == "is" then return a == b end
+	return a ~= b -- "is not"
+end
+
+-- =====================================================================
+--  SCOPES
+-- =====================================================================
+local function lookup(scope, name)
+	local s = scope
+	while s do
+		local v = s.vars[name]
+		if v ~= nil then return v end
+		s = s.parent
+	end
+	local b = BUILTINS[name]
+	if b ~= nil then return b end
+	if HOST and HOST.getGlobal then
+		local h = HOST.getGlobal(name)
+		if h ~= nil then return h end
+	end
+	throw("NameError", "name '" .. name .. "' is not defined")
+end
+
+local function assignName(scope, name, value)
+	local cs = scope.consts
+	if cs and cs[name] and scope.vars[name] ~= nil then
+		throw("TypeError", "cannot assign to const '" .. name .. "'")
+	end
+	local gn = scope.globalNames
+	if gn and gn[name] then
+		rootScope.vars[name] = value
+		return
+	end
+	local nl = scope.nonlocalNames
+	if nl and nl[name] then
+		local s = scope.parent
+		while s do
+			if s ~= rootScope and s.vars[name] ~= nil then
+				s.vars[name] = value
+				return
+			end
+			s = s.parent
+		end
+		throw("SyntaxError", "no binding for nonlocal '" .. name .. "' found")
+	end
+	scope.vars[name] = value
+end
+
+local function makeSuper(scope)
+	local s = scope
+	while s do
+		if s.fnCls and s.selfv ~= nil then
+			return setmetatable({ inst = s.selfv, cls = s.fnCls }, SuperMT)
+		end
+		s = s.parent
+	end
+	throw("RuntimeError", "super(): no enclosing class")
+end
+
+-- =====================================================================
+--  EVALUATOR
+-- =====================================================================
+local EVAL, EXEC = {}, {}
+
+eval = function(node, scope)
+	return EVAL[node.t](node, scope)
+end
+
+local function evalArgs(argNodes, scope)
+	local args, kw = {}, nil
+	for _, a in ipairs(argNodes) do
+		local kind = a.kind
+		if kind == "pos" then
+			args[#args + 1] = eval(a.value, scope)
+		elseif kind == "kw" then
+			kw = kw or {}
+			kw[a.name] = eval(a.value, scope)
+		elseif kind == "star" then
+			for _, item in ipairs(toArray(eval(a.value, scope))) do args[#args + 1] = item end
+		else -- "dstar"
+			local d = eval(a.value, scope)
+			if not isDict(d) then throw("TypeError", "argument after ** must be a mapping, not " .. typeName(d)) end
+			kw = kw or {}
+			for _, k in ipairs(d.keys) do kw[k] = d.vals[k] end
+		end
+	end
+	return args, kw
+end
+
+EVAL.Num = function(node) return node.v end
+EVAL.Str = function(node) return node.v end
+EVAL.Const = function(node) return node.v end
+EVAL.Name = function(node, scope) return lookup(scope, node.name) end
+
+EVAL.FStr = function(node, scope)
+	local out = {}
+	for i, p in ipairs(node.parts) do
+		if p.kind == "text" then
+			out[i] = p.s
+		else
+			local v = eval(p.node, scope)
+			if p.conv == "r" then v = repr(v) elseif p.conv == "s" then v = str(v) end
+			out[i] = formatSpec(v, p.spec)
+		end
+	end
+	return table.concat(out)
+end
+
+EVAL.List = function(node, scope)
+	local out = newList()
+	for i, item in ipairs(node.items) do out[i] = eval(item, scope) end
+	return out
+end
+EVAL.Tuple = EVAL.List
+
+EVAL.Dict = function(node, scope)
+	local d = newDict()
+	for i, kn in ipairs(node.keys) do
+		local k = eval(kn, scope)
+		checkHashable(k)
+		dictSet(d, k, eval(node.vals[i], scope))
+	end
+	return d
+end
+
+local function runComp(clauses, idx, scope, emit)
+	if idx > #clauses then
+		emit()
+		return
+	end
+	local c = clauses[idx]
+	local nextItem = makeIter(eval(c.iter, scope))
+	while true do
+		local ok, item = nextItem()
+		if not ok then break end
+		assignTarget(c.target, item, scope)
+		local pass = true
+		for _, cond in ipairs(c.conds) do
+			if not truthy(eval(cond, scope)) then
+				pass = false
+				break
+			end
+		end
+		if pass then runComp(clauses, idx + 1, scope, emit) end
+	end
+end
+
+EVAL.ListComp = function(node, scope)
+	local out = newList()
+	local inner = { vars = {}, parent = scope }
+	runComp(node.clauses, 1, inner, function() out[#out + 1] = eval(node.elt, inner) end)
+	return out
+end
+
+EVAL.DictComp = function(node, scope)
+	local d = newDict()
+	local inner = { vars = {}, parent = scope }
+	runComp(node.clauses, 1, inner, function()
+		local k = eval(node.key, inner)
+		checkHashable(k)
+		dictSet(d, k, eval(node.val, inner))
+	end)
+	return d
+end
+
+EVAL.Attr = function(node, scope)
+	return getattr(eval(node.obj, scope), node.name)
+end
+
+EVAL.Index = function(node, scope)
+	local obj = eval(node.obj, scope)
+	local idx = node.idx
+	if idx.t == "Slice" then
+		local lo = idx.lo and eval(idx.lo, scope)
+		local hi = idx.hi and eval(idx.hi, scope)
+		local step = idx.step and eval(idx.step, scope)
+		return getSlice(obj, lo, hi, step)
+	end
+	return getIndex(obj, eval(idx, scope))
+end
+
+EVAL.Call = function(node, scope)
+	local fnNode = node.fn
+	if fnNode.t == "Name" and fnNode.name == "super" and #node.args == 0 then
+		return makeSuper(scope)
+	end
+	local fn = eval(fnNode, scope)
+	local args, kw = evalArgs(node.args, scope)
+	currentLine = node.line
+	return callValue(fn, args, kw)
+end
+
+EVAL.BinOp = function(node, scope)
+	local a = eval(node.l, scope)
+	local b = eval(node.r, scope)
+	currentLine = node.line
+	return binop(node.op, a, b)
+end
+
+EVAL.BoolOp = function(node, scope)
+	local a = eval(node.l, scope)
+	if node.op == "and" then
+		if not truthy(a) then return a end
+	else
+		if truthy(a) then return a end
+	end
+	return eval(node.r, scope)
+end
+
+EVAL.Not = function(node, scope) return not truthy(eval(node.e, scope)) end
+
+EVAL.Neg = function(node, scope)
+	local v = eval(node.e, scope)
+	if type(v) == "number" then return -v end
+	if type(v) == "table" and getmetatable(v) == InstMT then
+		local m = classLookup(v.cls, "__neg__")
+		if m ~= nil then return callValue(bindMethod(v, m), {}, nil) end
+	end
+	local ok, r = pcall(function() return -v end)
+	if ok then return r end
+	throw("TypeError", "bad operand type for unary -: '" .. typeName(v) .. "'")
+end
+
+EVAL.Pos = function(node, scope)
+	local v = eval(node.e, scope)
+	if type(v) == "number" then return v end
+	throw("TypeError", "bad operand type for unary +: '" .. typeName(v) .. "'")
+end
+
+EVAL.Compare = function(node, scope)
+	local left = eval(node.first, scope)
+	for i, op in ipairs(node.ops) do
+		local right = eval(node.rest[i], scope)
+		currentLine = node.line
+		if not compareOp(op, left, right) then return false end
+		left = right
+	end
+	return true
+end
+
+EVAL.IfExp = function(node, scope)
+	if truthy(eval(node.cond, scope)) then return eval(node.a, scope) end
+	return eval(node.b, scope)
+end
+
+EVAL.Lambda = function(node, scope)
+	return makeFunction("<lambda>", node.params, node.body, scope, scope, true)
+end
+
+-- ---------------------------------------------------------------------
+--  assignment targets
+-- ---------------------------------------------------------------------
+assignTarget = function(target, value, scope)
+	local tp = target.t
+	if tp == "Name" then
+		assignName(scope, target.name, value)
+	elseif tp == "Attr" then
+		setattr(eval(target.obj, scope), target.name, value)
+	elseif tp == "Index" then
+		local obj = eval(target.obj, scope)
+		if target.idx.t == "Slice" then throw("TypeError", "slice assignment is not supported") end
+		setIndex(obj, eval(target.idx, scope), value)
+	else -- Tuple / List
+		local arr = toArray(value)
+		local n = #target.items
+		if #arr ~= n then
+			if #arr > n then
+				throw("ValueError", "too many values to unpack (expected " .. n .. ")")
+			end
+			throw("ValueError", "not enough values to unpack (expected " .. n .. ", got " .. #arr .. ")")
+		end
+		local copy = { unpack(arr) }
+		for i = 1, n do assignTarget(target.items[i], copy[i], scope) end
+	end
+end
+
+-- =====================================================================
+--  STATEMENTS
+-- =====================================================================
+local stopError = nil
+
+local function stopNow()
+	if not stopError then
+		local inst = setmetatable({ cls = ExcClasses.KeyboardInterrupt, attrs = { args = newList({ "Stopped" }) } }, InstMT)
+		stopError = setmetatable({ exc = inst, line = 0, stop = true }, ErrMT)
+	end
+	stopRequested = false
+	error(stopError, 0)
+end
+
+execBlock = function(stmts, scope)
+	for i = 1, #stmts do
+		local node = stmts[i]
+		steps = steps + 1
+		if stopRequested then stopNow() end
+		if steps % 3000 == 0 and HOST and HOST.yield then HOST.yield() end
+		currentLine = node.line or currentLine
+		local sig, val = EXEC[node.t](node, scope)
+		if sig then return sig, val end
+	end
+	return nil
+end
+
+EXEC.ExprStmt = function(node, scope)
+	eval(node.e, scope)
+end
+
+EXEC.Pass = function() end
+EXEC.Break = function() return "break" end
+EXEC.Continue = function() return "continue" end
+
+EXEC.Return = function(node, scope)
+	if node.value then return "return", eval(node.value, scope) end
+	return "return", NONE
+end
+
+EXEC.Assign = function(node, scope)
+	local value = eval(node.value, scope)
+	for _, target in ipairs(node.targets) do assignTarget(target, value, scope) end
+end
+
+EXEC.AnnAssign = function(node, scope)
+	if node.value then
+		local value = eval(node.value, scope)
+		if node.ann then checkAnn(value, node.ann, scope, "'" .. node.target.name .. "'") end
+		assignName(scope, node.target.name, value)
+	end
+	if node.const then
+		scope.consts = scope.consts or {}
+		scope.consts[node.target.name] = true
+	end
+end
+
+EXEC.AugAssign = function(node, scope)
+	local target = node.target
+	local cur = eval(target, scope)
+	local rhs = eval(node.value, scope)
+	currentLine = node.line
+	local result
+	if node.op == "+" and isList(cur) and isList(rhs) then
+		local copy = { unpack(rhs) }
+		for i = 1, #copy do cur[#cur + 1] = copy[i] end
+		result = cur
+	else
+		result = binop(node.op, cur, rhs)
+	end
+	assignTarget(target, result, scope)
+end
+
+EXEC.If = function(node, scope)
+	for _, test in ipairs(node.tests) do
+		if truthy(eval(test.cond, scope)) then return execBlock(test.body, scope) end
+	end
+	if node.orelse then return execBlock(node.orelse, scope) end
+end
+
+EXEC.While = function(node, scope)
+	local broke = false
+	while truthy(eval(node.cond, scope)) do
+		local sig, val = execBlock(node.body, scope)
+		if sig == "break" then broke = true break end
+		if sig == "return" then return sig, val end
+	end
+	if not broke and node.orelse then return execBlock(node.orelse, scope) end
+end
+
+EXEC.For = function(node, scope)
+	local nextItem = makeIter(eval(node.iter, scope))
+	local broke = false
+	while true do
+		local ok, item = nextItem()
+		if not ok then break end
+		assignTarget(node.target, item, scope)
+		local sig, val = execBlock(node.body, scope)
+		if sig == "break" then
+			broke = true
+			break
+		end
+		if sig == "return" then return sig, val end
+	end
+	if not broke and node.orelse then return execBlock(node.orelse, scope) end
+end
+
+EXEC.Def = function(node, scope)
+	local closure = scope
+	while closure.isClassBody do closure = closure.parent end
+	assignName(scope, node.name, makeFunction(node.name, node.params, node.body, closure, scope, false, node.ret))
+end
+
+EXEC.Class = function(node, scope)
+	local bases = {}
+	for _, bn in ipairs(node.bases) do
+		local b = eval(bn, scope)
+		if type(b) ~= "table" or getmetatable(b) ~= ClassMT then
+			throw("TypeError", "a class can only inherit from other classes")
+		end
+		bases[#bases + 1] = b
+	end
+	local bodyScope = { vars = {}, parent = scope, isClassBody = true }
+	execBlock(node.body, bodyScope)
+	local cls = setmetatable({ name = node.name, bases = bases, attrs = bodyScope.vars }, ClassMT)
+	for _, v in pairs(cls.attrs) do
+		if type(v) == "table" and getmetatable(v) == FuncMT then v.cls = cls end
+	end
+	assignName(scope, node.name, cls)
+end
+
+EXEC.Global = function(node, scope)
+	scope.globalNames = scope.globalNames or {}
+	for _, n in ipairs(node.names) do scope.globalNames[n] = true end
+end
+
+EXEC.Nonlocal = function(node, scope)
+	scope.nonlocalNames = scope.nonlocalNames or {}
+	for _, n in ipairs(node.names) do scope.nonlocalNames[n] = true end
+end
+
+local MODULES = {}
+
+local function moduleNamed(name)
+	local m = MODULES[name]
+	if m ~= nil then return m end
+	if HOST and HOST.getGlobal then
+		local h = HOST.getGlobal(name)
+		if h ~= nil then return h end
+	end
+	throw("ImportError", "No module named '" .. name .. "'")
+end
+
+EXEC.Import = function(node, scope)
+	for _, item in ipairs(node.names) do
+		local mod = moduleNamed(item.mod)
+		assignName(scope, item.alias or item.mod:match("^[^%.]+"), mod)
+	end
+end
+
+EXEC.FromImport = function(node, scope)
+	local mod = moduleNamed(node.mod)
+	if type(mod) ~= "table" and type(mod) ~= "userdata" then
+		throw("ImportError", "cannot import from '" .. node.mod .. "'")
+	end
+	if node.names == "*" then
+		if type(mod) ~= "table" then throw("ImportError", "cannot import * from '" .. node.mod .. "'") end
+		for k, v in pairs(mod) do
+			if type(k) == "string" and k:sub(1, 1) ~= "_" then assignName(scope, k, fromHost(v)) end
+		end
+		return
+	end
+	for _, item in ipairs(node.names) do
+		local ok, v = pcall(function() return mod[item.name] end)
+		if not ok or v == nil then
+			throw("ImportError", "cannot import name '" .. item.name .. "' from '" .. node.mod .. "'")
+		end
+		assignName(scope, item.alias or item.name, v)
+	end
+end
+
+EXEC.Del = function(node, scope)
+	for _, target in ipairs(node.targets) do
+		if target.t == "Name" then
+			if scope.vars[target.name] == nil then throw("NameError", "name '" .. target.name .. "' is not defined") end
+			scope.vars[target.name] = nil
+		elseif target.t == "Index" then
+			local obj = eval(target.obj, scope)
+			local idx = eval(target.idx, scope)
+			if isList(obj) then
+				toInt(idx, "list indices")
+				local n = #obj
+				local i = idx < 0 and idx + n or idx
+				if i < 0 or i >= n then throw("IndexError", "list assignment index out of range") end
+				table.remove(obj, i + 1)
+			elseif isDict(obj) then
+				if not dictDel(obj, idx) then throw("KeyError", repr(idx)) end
+			else
+				throw("TypeError", "'" .. typeName(obj) .. "' object doesn't support item deletion")
+			end
+		elseif target.t == "Attr" then
+			local obj = eval(target.obj, scope)
+			if type(obj) == "table" and getmetatable(obj) == InstMT then
+				obj.attrs[target.name] = nil
+			else
+				throw("TypeError", "cannot delete this attribute")
+			end
+		end
+	end
+end
+
+EXEC.Assert = function(node, scope)
+	if not truthy(eval(node.test, scope)) then
+		if node.msg then throw("AssertionError", str(eval(node.msg, scope))) end
+		throw("AssertionError", "")
+	end
+end
+
+EXEC.Raise = function(node, scope)
+	if not node.exc then
+		if currentExc then error(currentExc, 0) end
+		throw("RuntimeError", "No active exception to reraise")
+	end
+	local v = eval(node.exc, scope)
+	if type(v) == "table" and getmetatable(v) == ClassMT then v = instantiate(v, {}, nil) end
+	if type(v) == "table" and getmetatable(v) == InstMT and isSubclass(v.cls, ExcClasses.BaseException) then
+		error(setmetatable({ exc = v, line = node.line }, ErrMT), 0)
+	end
+	throw("TypeError", "exceptions must derive from BaseException")
+end
+
+local function normalizeError(e)
+	if type(e) == "table" and getmetatable(e) == ErrMT then return e end
+	return makeError("RuntimeError", cleanErr(e))
+end
+
+local function handlerMatches(h, err, scope)
+	if err.stop then return false end
+	if not h.kind then return true end
+	local kind = eval(h.kind, scope)
+	local list = isList(kind) and kind or { kind }
+	for _, k in ipairs(list) do
+		if type(k) == "table" and getmetatable(k) == ClassMT and isSubclass(err.exc.cls, k) then return true end
+	end
+	return false
+end
+
+EXEC.Try = function(node, scope)
+	local savedDepth = depth
+	local ok, sig, val = pcall(execBlock, node.body, scope)
+	local retSig, retVal, pending
+	if ok then
+		retSig, retVal = sig, val
+		if sig == nil and node.orelse then
+			local ok2, s2, v2 = pcall(execBlock, node.orelse, scope)
+			if ok2 then retSig, retVal = s2, v2 else pending = normalizeError(s2) end
+		end
+	else
+		depth = savedDepth
+		local err = normalizeError(sig)
+		local handled = false
+		for _, h in ipairs(node.handlers) do
+			if handlerMatches(h, err, scope) then
+				handled = true
+				if h.name then assignName(scope, h.name, err.exc) end
+				local prev = currentExc
+				currentExc = err
+				local ok3, s3, v3 = pcall(execBlock, h.body, scope)
+				currentExc = prev
+				if ok3 then
+					retSig, retVal = s3, v3
+				else
+					depth = savedDepth
+					pending = normalizeError(s3)
+				end
+				break
+			end
+		end
+		if not handled then pending = err end
+	end
+	if node.final then
+		local sf, vf = execBlock(node.final, scope)
+		if sf then return sf, vf end
+	end
+	if pending then error(pending, 0) end
+	return retSig, retVal
+end
+
+-- =====================================================================
+--  EXCEPTIONS
+-- =====================================================================
+local function newClass(name, bases)
+	return setmetatable({ name = name, bases = bases or {}, attrs = {} }, ClassMT)
+end
+
+do
+	local base = newClass("BaseException")
+	base.attrs.__init__ = builtin("__init__", function(args)
+		local self = args[1]
+		local rest = newList()
+		for i = 2, #args do rest[#rest + 1] = args[i] end
+		self.attrs.args = rest
+		return NONE
+	end)
+	ExcClasses.BaseException = base
+	local function add(name, parent)
+		ExcClasses[name] = newClass(name, { ExcClasses[parent] })
+	end
+	add("Exception", "BaseException")
+	add("KeyboardInterrupt", "BaseException")
+	add("SystemExit", "BaseException")
+	add("ArithmeticError", "Exception")
+	add("ZeroDivisionError", "ArithmeticError")
+	add("LookupError", "Exception")
+	add("IndexError", "LookupError")
+	add("KeyError", "LookupError")
+	add("ValueError", "Exception")
+	add("TypeError", "Exception")
+	add("NameError", "Exception")
+	add("AttributeError", "Exception")
+	add("RuntimeError", "Exception")
+	add("RecursionError", "RuntimeError")
+	add("NotImplementedError", "RuntimeError")
+	add("AssertionError", "Exception")
+	add("ImportError", "Exception")
+	add("OSError", "Exception")
+	add("StopIteration", "Exception")
+	add("SyntaxError", "Exception")
+	for name, cls in pairs(ExcClasses) do BUILTINS[name] = cls end
+end
+
+-- =====================================================================
+--  BUILTIN FUNCTIONS
+-- =====================================================================
+local function def(name, fn)
+	local b = builtin(name, fn)
+	BUILTINS[name] = b
+	return b
+end
+
+local function defType(name, fn, matches)
+	local b = def(name, fn)
+	b.typeName = matches or name
+	return b
+end
+
+local function needNumber(v, what)
+	if type(v) ~= "number" then
+		throw("TypeError", (what or "argument") .. " must be a number, not '" .. typeName(v) .. "'")
+	end
+	return v
+end
+
+local function trunc(x)
+	if x >= 0 then return floor(x) end
+	return -floor(-x)
+end
+
+local function roundHalfEven(x)
+	local f = floor(x)
+	local diff = x - f
+	if diff < 0.5 then return f end
+	if diff > 0.5 then return f + 1 end
+	if f % 2 == 0 then return f end
+	return f + 1
+end
+
+local function emitLines(text)
+	for line in (text .. "\n"):gmatch("(.-)\n") do
+		if HOST and HOST.print then HOST.print(line) end
+	end
+end
+
+def("print", function(args, kw)
+	local parts = {}
+	for i = 1, #args do parts[i] = str(args[i]) end
+	local sep = kw.sep
+	if sep == nil or sep == NONE then sep = " " end
+	local endv = kw["end"]
+	if endv == nil or endv == NONE then endv = "\n" end
+	local text = printBuffer .. table.concat(parts, sep) .. endv
+	if text:sub(-1) == "\n" then
+		emitLines(text:sub(1, -2))
+		printBuffer = ""
+	else
+		printBuffer = text
+	end
+	return NONE
+end)
+
+def("len", function(args) return lengthOf(args[1]) end)
+
+defType("range", function(args)
+	local a, b, c = args[1], args[2], args[3]
+	local start, stop, step = 0, nil, 1
+	if #args == 0 or #args > 3 then throw("TypeError", "range expected 1 to 3 arguments") end
+	if #args == 1 then stop = a else start, stop, step = a, b, c or 1 end
+	toInt(start, "range() argument")
+	toInt(stop, "range() argument")
+	toInt(step, "range() argument")
+	if step == 0 then throw("ValueError", "range() arg 3 must not be zero") end
+	return setmetatable({ start = start, stop = stop, step = step }, RangeMT)
+end)
+
+defType("str", function(args)
+	if args[1] == nil then return "" end
+	return str(args[1])
+end)
+
+defType("int", function(args)
+	local v = args[1]
+	if v == nil then return 0 end
+	if type(v) == "number" then
+		if v ~= v or v == huge or v == -huge then throw("ValueError", "cannot convert float " .. fmtNumber(v) .. " to integer") end
+		return trunc(v)
+	elseif type(v) == "boolean" then
+		return v and 1 or 0
+	elseif type(v) == "string" then
+		local base = args[2] or 10
+		local s = v:match("^%s*(.-)%s*$")
+		s = s:gsub("_", "")
+		local n = tonumber(s, base)
+		if n == nil or s == "" then throw("ValueError", "invalid literal for int() with base " .. base .. ": " .. repr(v)) end
+		return n
+	end
+	throw("TypeError", "int() argument must be a string or a number, not '" .. typeName(v) .. "'")
+end)
+
+defType("float", function(args)
+	local v = args[1]
+	if v == nil then return 0 end
+	if type(v) == "number" then return v end
+	if type(v) == "boolean" then return v and 1 or 0 end
+	if type(v) == "string" then
+		local s = v:match("^%s*(.-)%s*$"):lower()
+		if s == "inf" or s == "+inf" or s == "infinity" then return huge end
+		if s == "-inf" or s == "-infinity" then return -huge end
+		if s == "nan" then return 0 / 0 end
+		local n = tonumber(s)
+		if n == nil or s:find("^[%+%-]?0x") then throw("ValueError", "could not convert string to float: " .. repr(v)) end
+		return n
+	end
+	throw("TypeError", "float() argument must be a string or a number, not '" .. typeName(v) .. "'")
+end)
+
+defType("bool", function(args)
+	if args[1] == nil then return false end
+	return truthy(args[1])
+end)
+
+defType("list", function(args)
+	if args[1] == nil then return newList() end
+	return newList({ unpack(toArray(args[1])) })
+end)
+
+defType("tuple", function(args)
+	if args[1] == nil then return newList() end
+	return newList({ unpack(toArray(args[1])) })
+end, "list")
+
+defType("dict", function(args, kw)
+	local d = newDict()
+	if args[1] ~= nil then DICT_METHODS.update(d, { args[1] }, EMPTY) end
+	DICT_METHODS.update(d, {}, kw)
+	return d
+end)
+
+BUILTINS["NoneType"] = setmetatable({ name = "NoneType", typeName = "NoneType", fn = function() return NONE end }, BuiltinMT)
+
+def("type", function(args)
+	local v = args[1]
+	if type(v) == "table" and getmetatable(v) == InstMT then return v.cls end
+	if type(v) == "table" and getmetatable(v) == ClassMT then return BUILTINS.type end
+	local tn = typeName(v)
+	return BUILTINS[tn] or tn
+end).typeName = "type"
+
+local function isInstanceOf(v, cls)
+	if isList(cls) then
+		for i = 1, #cls do
+			if isInstanceOf(v, cls[i]) then return true end
+		end
+		return false
+	end
+	if type(cls) == "table" then
+		local mt = getmetatable(cls)
+		if mt == ClassMT then
+			return type(v) == "table" and getmetatable(v) == InstMT and isSubclass(v.cls, cls)
+		elseif mt == BuiltinMT and cls.typeName then
+			local tn = typeName(v)
+			if cls.typeName == "float" then return type(v) == "number" end
+			return tn == cls.typeName
+		end
+	end
+	throw("TypeError", "isinstance() arg 2 must be a type or a tuple of types")
+end
+def("isinstance", function(args) return isInstanceOf(args[1], args[2]) end)
+
+def("issubclass", function(args)
+	local a, b = args[1], args[2]
+	if type(a) == "table" and getmetatable(a) == ClassMT and type(b) == "table" and getmetatable(b) == ClassMT then
+		return isSubclass(a, b)
+	end
+	return false
+end)
+
+def("callable", function(args)
+	local v = args[1]
+	if type(v) == "function" then return true end
+	if type(v) == "table" then
+		local mt = getmetatable(v)
+		return mt == FuncMT or mt == BuiltinMT or mt == BoundMT or mt == ClassMT
+	end
+	return false
+end)
+
+def("repr", function(args) return repr(args[1]) end)
+
+def("abs", function(args)
+	local v = args[1]
+	if type(v) == "number" then return mabs(v) end
+	throw("TypeError", "bad operand type for abs(): '" .. typeName(v) .. "'")
+end)
+
+local function minmax(name, args, kw, isMax)
+	local items
+	if #args == 1 then items = toArray(args[1]) else items = args end
+	if #items == 0 then
+		if kw.default ~= nil then return kw.default end
+		throw("ValueError", name .. "() arg is an empty sequence")
+	end
+	local keyFn = kw.key
+	if keyFn == NONE then keyFn = nil end
+	local best, bestKey
+	for i = 1, #items do
+		local item = items[i]
+		local k = item
+		if keyFn then k = callValue(keyFn, { item }, nil) end
+		if best == nil then
+			best, bestKey = item, k
+		else
+			local better
+			if isMax then better = lessThan(bestKey, k) else better = lessThan(k, bestKey) end
+			if better then best, bestKey = item, k end
+		end
+	end
+	return best
+end
+def("min", function(args, kw) return minmax("min", args, kw, false) end)
+def("max", function(args, kw) return minmax("max", args, kw, true) end)
+
+def("sum", function(args, kw)
+	local total = args[2]
+	if total == nil then total = kw.start end
+	if total == nil then total = 0 end
+	for _, item in ipairs(toArray(args[1])) do total = binop("+", total, item) end
+	return total
+end)
+
+def("round", function(args)
+	local x = needNumber(args[1], "round() argument")
+	local nd = args[2]
+	if nd == nil or nd == NONE then return roundHalfEven(x) end
+	local m = 10 ^ nd
+	return roundHalfEven(x * m) / m
+end)
+
+def("sorted", function(args, kw)
+	return newList(sortWithKey(toArray(args[1]), kw.key, truthy(kw.reverse or false)))
+end)
+
+def("reversed", function(args)
+	local arr = toArray(args[1])
+	local out = newList()
+	for i = #arr, 1, -1 do out[#out + 1] = arr[i] end
+	return out
+end)
+
+def("enumerate", function(args, kw)
+	local start = args[2]
+	if start == nil then start = kw.start end
+	if start == nil then start = 0 end
+	local out, i = newList(), start
+	for _, item in ipairs(toArray(args[1])) do
+		out[#out + 1] = newList({ i, item })
+		i = i + 1
+	end
+	return out
+end)
+
+def("zip", function(args)
+	local arrays, shortest = {}, huge
+	for i = 1, #args do
+		arrays[i] = toArray(args[i])
+		shortest = mmin(shortest, #arrays[i])
+	end
+	local out = newList()
+	if #args == 0 then return out end
+	for i = 1, shortest do
+		local row = newList()
+		for j = 1, #arrays do row[j] = arrays[j][i] end
+		out[#out + 1] = row
+	end
+	return out
+end)
+
+def("map", function(args)
+	local fn = args[1]
+	local out = newList()
+	if #args == 2 then
+		for _, item in ipairs(toArray(args[2])) do out[#out + 1] = callValue(fn, { item }, nil) end
+		return out
+	end
+	local arrays, shortest = {}, huge
+	for i = 2, #args do
+		arrays[i - 1] = toArray(args[i])
+		shortest = mmin(shortest, #arrays[i - 1])
+	end
+	for i = 1, shortest do
+		local call = {}
+		for j = 1, #arrays do call[j] = arrays[j][i] end
+		out[#out + 1] = callValue(fn, call, nil)
+	end
+	return out
+end)
+
+def("filter", function(args)
+	local fn = args[1]
+	local out = newList()
+	for _, item in ipairs(toArray(args[2])) do
+		local keep
+		if fn == NONE then keep = truthy(item) else keep = truthy(callValue(fn, { item }, nil)) end
+		if keep then out[#out + 1] = item end
+	end
+	return out
+end)
+
+def("any", function(args)
+	for _, item in ipairs(toArray(args[1])) do
+		if truthy(item) then return true end
+	end
+	return false
+end)
+def("all", function(args)
+	for _, item in ipairs(toArray(args[1])) do
+		if not truthy(item) then return false end
+	end
+	return true
+end)
+
+def("divmod", function(args)
+	local a, b = needNumber(args[1], "divmod()"), needNumber(args[2], "divmod()")
+	if b == 0 then throw("ZeroDivisionError", "integer division or modulo by zero") end
+	local q = floor(a / b)
+	return newList({ q, a - q * b })
+end)
+
+def("pow", function(args)
+	local a, b = needNumber(args[1], "pow()"), needNumber(args[2], "pow()")
+	if args[3] ~= nil and args[3] ~= NONE then
+		local m, result, base, e = args[3], 1, a % args[3], b
+		while e > 0 do
+			if e % 2 == 1 then result = (result * base) % m end
+			base = (base * base) % m
+			e = floor(e / 2)
+		end
+		return result
+	end
+	return a ^ b
+end)
+
+def("chr", function(args) return utf8.char(toInt(args[1], "chr() argument")) end)
+def("ord", function(args)
+	local s = needString(args[1], "ord() argument")
+	if strLen(s) ~= 1 then throw("TypeError", "ord() expected a character, but string of length " .. strLen(s) .. " found") end
+	return utf8.codepoint(s)
+end)
+def("hex", function(args)
+	local n = toInt(args[1], "hex() argument")
+	return (n < 0 and "-0x" or "0x") .. string.format("%x", mabs(n))
+end)
+def("bin", function(args)
+	local n = toInt(args[1], "bin() argument")
+	return (n < 0 and "-0b" or "0b") .. toBinary(mabs(n))
+end)
+
+def("hasattr", function(args)
+	return (pcall(getattr, args[1], needString(args[2], "hasattr() name")))
+end)
+def("getattr", function(args)
+	local ok, v = pcall(getattr, args[1], needString(args[2], "getattr() name"))
+	if ok then return v end
+	if args[3] ~= nil then return args[3] end
+	error(v, 0)
+end)
+def("setattr", function(args)
+	setattr(args[1], needString(args[2], "setattr() name"), args[3])
+	return NONE
+end)
+
+def("sleep", function(args)
+	local s = needNumber(args[1], "sleep() argument")
+	if HOST and HOST.sleep then HOST.sleep(s) end
+	if stopRequested then stopNow() end
+	return NONE
+end)
+
+def("exit", function()
+	stopRequested = true
+	stopNow()
+end)
+BUILTINS.quit = BUILTINS.exit
+
+-- =====================================================================
+--  MODULES  (math, random, time)  - also available without `import`
+-- =====================================================================
+local function numFn(name, f)
+	return builtin(name, function(args)
+		return f(needNumber(args[1], name .. "() argument"), args[2])
+	end)
+end
+
+local function mathDomain(ok)
+	if not ok then throw("ValueError", "math domain error") end
+end
+
+MODULES.math = {
+	pi = math.pi, e = math.exp(1), tau = math.pi * 2, inf = huge, nan = 0 / 0,
+	sqrt = numFn("sqrt", function(x)
+		mathDomain(x >= 0)
+		return math.sqrt(x)
+	end),
+	floor = numFn("floor", floor),
+	ceil = numFn("ceil", math.ceil),
+	trunc = numFn("trunc", trunc),
+	fabs = numFn("fabs", mabs),
+	sin = numFn("sin", math.sin), cos = numFn("cos", math.cos), tan = numFn("tan", math.tan),
+	asin = numFn("asin", function(x)
+		mathDomain(x >= -1 and x <= 1)
+		return math.asin(x)
+	end),
+	acos = numFn("acos", function(x)
+		mathDomain(x >= -1 and x <= 1)
+		return math.acos(x)
+	end),
+	atan = numFn("atan", math.atan),
+	atan2 = builtin("atan2", function(args)
+		return (math.atan2 or math.atan)(needNumber(args[1], "atan2()"), needNumber(args[2], "atan2()"))
+	end),
+	exp = numFn("exp", math.exp),
+	log = numFn("log", function(x, base)
+		mathDomain(x > 0)
+		if base ~= nil then return math.log(x) / math.log(base) end
+		return math.log(x)
+	end),
+	log2 = numFn("log2", function(x)
+		mathDomain(x > 0)
+		return math.log(x) / math.log(2)
+	end),
+	log10 = numFn("log10", function(x)
+		mathDomain(x > 0)
+		return math.log(x) / math.log(10)
+	end),
+	pow = builtin("pow", function(args) return needNumber(args[1], "pow()") ^ needNumber(args[2], "pow()") end),
+	fmod = builtin("fmod", function(args) return math.fmod(needNumber(args[1], "fmod()"), needNumber(args[2], "fmod()")) end),
+	hypot = builtin("hypot", function(args)
+		local total = 0
+		for i = 1, #args do total = total + needNumber(args[i], "hypot()") ^ 2 end
+		return math.sqrt(total)
+	end),
+	degrees = numFn("degrees", function(x) return x * 180 / math.pi end),
+	radians = numFn("radians", function(x) return x * math.pi / 180 end),
+	isnan = numFn("isnan", function(x) return x ~= x end),
+	isinf = numFn("isinf", function(x) return x == huge or x == -huge end),
+	gcd = builtin("gcd", function(args)
+		local a, b = mabs(toInt(args[1], "gcd()")), mabs(toInt(args[2], "gcd()"))
+		while b ~= 0 do a, b = b, a % b end
+		return a
+	end),
+	factorial = numFn("factorial", function(x)
+		if x < 0 or x ~= floor(x) then throw("ValueError", "factorial() only accepts non-negative integers") end
+		local r = 1
+		for i = 2, x do r = r * i end
+		return r
+	end),
+}
+
+MODULES.random = {
+	random = builtin("random", function() return math.random() end),
+	randint = builtin("randint", function(args)
+		local a, b = toInt(args[1], "randint()"), toInt(args[2], "randint()")
+		if a > b then throw("ValueError", "empty range for randint()") end
+		return math.random(a, b)
+	end),
+	randrange = builtin("randrange", function(args)
+		local a, b = 0, nil
+		if #args == 1 then b = toInt(args[1], "randrange()") else a, b = toInt(args[1], "randrange()"), toInt(args[2], "randrange()") end
+		if a >= b then throw("ValueError", "empty range for randrange()") end
+		return math.random(a, b - 1)
+	end),
+	uniform = builtin("uniform", function(args)
+		local a, b = needNumber(args[1], "uniform()"), needNumber(args[2], "uniform()")
+		return a + (b - a) * math.random()
+	end),
+	choice = builtin("choice", function(args)
+		local arr = toArray(args[1])
+		if #arr == 0 then throw("IndexError", "Cannot choose from an empty sequence") end
+		return arr[math.random(1, #arr)]
+	end),
+	shuffle = builtin("shuffle", function(args)
+		local l = args[1]
+		if not isList(l) then throw("TypeError", "shuffle() needs a list") end
+		for i = #l, 2, -1 do
+			local j = math.random(1, i)
+			l[i], l[j] = l[j], l[i]
+		end
+		return NONE
+	end),
+	sample = builtin("sample", function(args)
+		local pool = { unpack(toArray(args[1])) }
+		local k = toInt(args[2], "sample()")
+		if k > #pool or k < 0 then throw("ValueError", "Sample larger than population or is negative") end
+		local out = newList()
+		for _ = 1, k do out[#out + 1] = table.remove(pool, math.random(1, #pool)) end
+		return out
+	end),
+	seed = builtin("seed", function(args)
+		math.randomseed(type(args[1]) == "number" and args[1] or os.time())
+		return NONE
+	end),
+}
+
+MODULES.time = {
+	time = builtin("time", function() return os.time() end),
+	clock = builtin("clock", function() return os.clock() end),
+	perf_counter = builtin("perf_counter", function() return os.clock() end),
+	sleep = BUILTINS.sleep,
+}
+
+BUILTINS.math = MODULES.math
+BUILTINS.random = MODULES.random
+BUILTINS.time = MODULES.time
+
+-- repr of a builtin type object looks like Python's
+do
+	local oldRepr = repr
+	repr = function(v, level)
+		if type(v) == "table" and getmetatable(v) == BuiltinMT and v.typeName then
+			return "<class '" .. v.typeName .. "'>"
+		end
+		return oldRepr(v, level)
+	end
+end
+
+-- =====================================================================
+--  HOST  (how Aether talks to Roblox and to the panel)
+-- =====================================================================
+local function color(r, g, b)
+	if Color3 and Color3.fromRGB then return Color3.fromRGB(r, g, b) end
+	return nil
+end
+local AMBER = color(255, 200, 0)
+local RED = color(255, 150, 150)
+
+local ROBLOX = {}
+pcall(function()
+	ROBLOX.game = game
+	ROBLOX.workspace = workspace
+	ROBLOX.Instance = Instance
+	ROBLOX.Vector3 = Vector3
+	ROBLOX.Vector2 = Vector2
+	ROBLOX.CFrame = CFrame
+	ROBLOX.Color3 = Color3
+	ROBLOX.BrickColor = BrickColor
+	ROBLOX.UDim = UDim
+	ROBLOX.UDim2 = UDim2
+	ROBLOX.Enum = Enum
+	ROBLOX.TweenInfo = TweenInfo
+	ROBLOX.Random = Random
+	ROBLOX.task = task
+end)
+
+local function report(text, col)
+	if linuxHooks and linuxHooks.report then
+		linuxHooks.report(text, col)
+	elseif context.addLine then
+		context.addLine(text, col)
+	end
+end
+
+local function defaultHost()
+	local host = {}
+	host.print = function(text) report(text, AMBER) end
+	host.error = function(text) report(text, RED) end
+	host.yield = function() task.wait() end
+	host.sleep = function(seconds) task.wait(seconds) end
+	host.getGlobal = function(name)
+		local g = linuxHooks and linuxHooks.globals
+		if g and g[name] ~= nil then return g[name] end
+		local x = linuxHooks and linuxHooks.extraGlobals
+		if x and x[name] ~= nil then return x[name] end
+		return ROBLOX[name]
+	end
+	return host
+end
+
+-- =====================================================================
+--  PUBLIC API   (linuxHooks.aether, used by the {} editor)
+-- =====================================================================
+local aether = { version = AETHER_VERSION }
+local running = false
+
+function aether.isRunning() return running end
+
+function aether.stop()
+	if running then stopRequested = true end
+end
+
+-- lets the tests (or another package) swap the host
+function aether.setHost(h) HOST = h end
+
+-- runs a program. Returns true, or false and a readable error message.
+function aether.run(source)
+	if running then return false, "an Aether program is already running (press Stop first)" end
+	running = true
+	HOST = HOST or defaultHost()
+	steps, depth, stopRequested, currentExc, printBuffer, currentLine = 0, 0, false, nil, "", 0
+	local ok, err = pcall(function()
+		local tokens = tokenize(source, 1)
+		local program = parseProgram(tokens)
+		rootScope = { vars = {} }
+		execBlock(program, rootScope)
+	end)
+	if printBuffer ~= "" then
+		emitLines(printBuffer)
+		printBuffer = ""
+	end
+	running = false
+	if ok then return true end
+	return false, formatError(err)
+end
+
+-- used by the tests: parse only
+function aether.check(source)
+	local ok, err = pcall(function() parseProgram(tokenize(source, 1)) end)
+	if ok then return true end
+	return false, formatError(err)
+end
+
+linuxHooks.aether = aether
+
+registerPackage("aether", function()
+	return "Aether " .. AETHER_VERSION .. " is ready: press the language button in the {} editor to switch between Lua and Aether."
+end, function()
+	if running then stopRequested = true end
+	linuxHooks.aether = nil
+	return "Aether language removed."
+end)
