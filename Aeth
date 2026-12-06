@@ -408,16 +408,959 @@ local function tokenize(src, firstLine)
 	push("EOF")
 	return tokens
 end
+-- =====================================================================
+--  STAGE 1 "BASIC"  : brace syntax (C++ / Lua / Python mix) -> layout tokens
+--  STAGE 2 "ADVANCED": glyph-encoded token stream (obfuscated form)
+--  Both end up as the same layout tokens the Python-style parser reads.
+-- =====================================================================
+local ADV = { inGen = 0, epoch = 0, threadEpoch = {}, IterMT = {}, TaskMT = {} }
+local B_OPS3 = { ["**="] = true, ["..="] = true, ["??="] = true, ["<<="] = true, [">>="] = true }
+local B_OPS2 = { ["=="] = true, ["!="] = true, ["<="] = true, [">="] = true, ["**"] = true,
+	["+="] = true, ["-="] = true, ["*="] = true, ["/="] = true, ["%="] = true, ["->"] = true,
+	["&&"] = true, ["||"] = true, ["++"] = true, ["--"] = true, [".."] = true,
+	["|>"] = true, ["=>"] = true, ["??"] = true, ["<<"] = true, [">>"] = true, ["|="] = true, ["&="] = true, ["^="] = true }
+local B_OPS1 = "+-*/%<>=()[]{},:.;!|&^~?@"
+
+local function bTok(tp, val, ln) return { type = tp, value = val, line = ln } end
+
+-- reads a quoted string starting at pos (pos points at the opening quote)
+local function bReadString(src, pos, line)
+	local c = src:sub(pos, pos)
+	local q3 = src:sub(pos, pos + 2) == c .. c .. c
+	local quoteLen = q3 and 3 or 1
+	local close = q3 and (c .. c .. c) or c
+	local i = pos + quoteLen
+	local startLine, startI = line, i
+	local len = #src
+	while true do
+		if i > len then syntaxError("unterminated string", startLine) end
+		local d = src:sub(i, i)
+		if d == "\\" then
+			if src:sub(i + 1, i + 1) == "\n" then line = line + 1 end
+			i = i + 2
+		elseif src:sub(i, i + quoteLen - 1) == close then
+			break
+		elseif d == "\n" then
+			if not q3 then syntaxError("unterminated string", startLine) end
+			line = line + 1
+			i = i + 1
+		else
+			i = i + 1
+		end
+	end
+	return src:sub(startI, i - 1), i + quoteLen, line, startLine
+end
+
+local function bRawLex(src)
+	local tokens = {}
+	src = (src:gsub("\r\n", "\n"):gsub("\r", "\n"))
+	local pos, len, line = 1, #src, 1
+	while pos <= len do
+		local c = src:sub(pos, pos)
+		local two = src:sub(pos, pos + 1)
+		if c == " " or c == "\t" then
+			pos = pos + 1
+		elseif c == "\n" then
+			tokens[#tokens + 1] = bTok("NL", nil, line)
+			pos = pos + 1
+			line = line + 1
+		elseif c == "#" or two == "//" then
+			while pos <= len and src:sub(pos, pos) ~= "\n" do pos = pos + 1 end
+		elseif two == "/*" then
+			local e = src:find("*/", pos + 2, true)
+			local stop = e and (e + 1) or len
+			for _ in src:sub(pos, stop):gmatch("\n") do line = line + 1 end
+			pos = stop + 1
+		elseif c:match("%d") or (c == "." and src:sub(pos + 1, pos + 1):match("%d")) then
+			local hex = src:match("^0[xX]%x+", pos)
+			if hex then
+				tokens[#tokens + 1] = bTok("NUM", tonumber(hex:sub(3), 16), line)
+				pos = pos + #hex
+			else
+				local intPart = src:match("^[%d_]+", pos) or ""
+				local p = pos + #intPart
+				local frac = ""
+				if src:sub(p, p) == "." and src:sub(p + 1, p + 1):match("%d") then
+					frac = src:match("^%.[%d_]+", p)
+					p = p + #frac
+				end
+				local exp = src:match("^[eE][%+%-]?%d+", p) or ""
+				p = p + #exp
+				local text = (intPart .. frac .. exp):gsub("_", "")
+				tokens[#tokens + 1] = bTok("NUM", tonumber(text), line)
+				pos = p
+			end
+		elseif c:match("[%a_\128-\255]") then
+			local word = src:match("^[%w_\128-\255]+", pos)
+			local after = src:sub(pos + #word, pos + #word)
+			local lower = word:lower()
+			if (after == '"' or after == "'") and (lower == "f" or lower == "r" or lower == "fr" or lower == "rf") then
+				local isF = lower:find("f", 1, true) ~= nil
+				local isRaw = lower:find("r", 1, true) ~= nil
+				local body, np, nl, startLine = bReadString(src, pos + #word, line)
+				if isF then
+					tokens[#tokens + 1] = bTok("FSTR", parseFString(body, isRaw, startLine), startLine)
+				else
+					tokens[#tokens + 1] = bTok("STR", isRaw and body or unescape(body), startLine)
+				end
+				pos, line = np, nl
+			else
+				pos = pos + #word
+				if KEYWORDS[word] then
+					tokens[#tokens + 1] = bTok("KW", word, line)
+				else
+					tokens[#tokens + 1] = bTok("NAME", word, line)
+				end
+			end
+		elseif c == '"' or c == "'" then
+			local body, np, nl, startLine = bReadString(src, pos, line)
+			tokens[#tokens + 1] = bTok("STR", unescape(body), startLine)
+			pos, line = np, nl
+		else
+			local three = src:sub(pos, pos + 2)
+			if B_OPS3[three] then
+				tokens[#tokens + 1] = bTok("OP", three, line)
+				pos = pos + 3
+			elseif B_OPS2[two] then
+				tokens[#tokens + 1] = bTok("OP", two, line)
+				pos = pos + 2
+			elseif B_OPS1:find(c, 1, true) then
+				tokens[#tokens + 1] = bTok("OP", c, line)
+				pos = pos + 1
+			else
+				syntaxError("unexpected character '" .. c .. "'", line)
+			end
+		end
+	end
+	tokens[#tokens + 1] = bTok("EOF", nil, line)
+	return tokens
+end
+
+local function bIsOp(t, v) return t ~= nil and t.type == "OP" and t.value == v end
+
+-- previous token that is not a newline
+local function bPrevSig(raw, i)
+	local j = i - 1
+	while j >= 1 and raw[j].type == "NL" do j = j - 1 end
+	return raw[j]
+end
+
+local B_DICT_WORDS = { ["return"] = true, ["in"] = true, ["and"] = true, ["or"] = true, ["not"] = true,
+	["is"] = true, ["lambda"] = true, ["throw"] = true, ["raise"] = true, ["yield"] = true, ["case"] = true, ["await"] = true }
+
+-- does a "{" after this token start a dictionary (true) or a block (false)?
+local function bDictAfter(prev)
+	if prev == nil then return false end
+	if prev.type == "OP" then
+		return not (prev.value == ")" or prev.value == "]" or prev.value == "}")
+	end
+	if prev.type == "KW" or prev.type == "NAME" then return B_DICT_WORDS[prev.value] == true end
+	return false
+end
+
+-- index of the "{" that opens the block of a header starting at "start"
+local function bFindBlockOpen(raw, start)
+	local depth = 0
+	local j = start
+	while raw[j] and raw[j].type ~= "EOF" do
+		local t = raw[j]
+		if t.type == "OP" then
+			local v = t.value
+			if v == "(" or v == "[" then
+				depth = depth + 1
+			elseif v == ")" or v == "]" then
+				depth = depth - 1
+			elseif v == "{" then
+				if depth == 0 and not bDictAfter(bPrevSig(raw, j)) then return j end
+				depth = depth + 1
+			elseif v == "}" then
+				depth = depth - 1
+			end
+		end
+		j = j + 1
+	end
+	return nil
+end
+
+-- splits a token list on top-level commas
+local function bSplitCommas(list)
+	local groups, cur, depth = {}, {}, 0
+	for _, t in ipairs(list) do
+		if t.type == "OP" and (t.value == "(" or t.value == "[" or t.value == "{") then depth = depth + 1 end
+		if t.type == "OP" and (t.value == ")" or t.value == "]" or t.value == "}") then depth = depth - 1 end
+		if t.type == "OP" and t.value == "," and depth == 0 then
+			groups[#groups + 1] = cur
+			cur = {}
+		else
+			cur[#cur + 1] = t
+		end
+	end
+	groups[#groups + 1] = cur
+	return groups
+end
+
+local function bAppend(dst, src)
+	for _, t in ipairs(src) do dst[#dst + 1] = t end
+end
+
+local function bStripParens(list)
+	if #list >= 2 and bIsOp(list[1], "(") and bIsOp(list[#list], ")") then
+		local depth = 0
+		for idx, t in ipairs(list) do
+			if t.type == "OP" and t.value == "(" then depth = depth + 1 end
+			if t.type == "OP" and t.value == ")" then
+				depth = depth - 1
+				if depth == 0 and idx < #list then return list end
+			end
+		end
+		local inner = {}
+		for idx = 2, #list - 1 do inner[#inner + 1] = list[idx] end
+		return inner
+	end
+	return list
+end
+
+-- rewrites function / for / catch / class headers into the shapes the parser knows
+local function bPrepass(raw)
+	local out = {}
+	local i = 1
+	local nest = 0 -- open ( [ and dictionary braces (a "for" inside them is a comprehension)
+	while i <= #raw do
+		local t = raw[i]
+		local word = (t.type == "NAME" or t.type == "KW") and t.value or nil
+		if word == "fn" or word == "function" then
+			local nameTok, openTok = raw[i + 1], raw[i + 2]
+			if not (nameTok and nameTok.type == "NAME" and bIsOp(openTok, "(")) then
+				syntaxError("expected a function name and '(' after '" .. word .. "'", t.line)
+			end
+			out[#out + 1] = bTok("KW", "def", t.line)
+			out[#out + 1] = nameTok
+			out[#out + 1] = openTok
+			local j, depth, params = i + 3, 1, {}
+			while raw[j] and raw[j].type ~= "EOF" do
+				local pt = raw[j]
+				if pt.type == "OP" and (pt.value == "(" or pt.value == "[" or pt.value == "{") then depth = depth + 1 end
+				if pt.type == "OP" and (pt.value == ")" or pt.value == "]" or pt.value == "}") then
+					depth = depth - 1
+					if depth == 0 then break end
+				end
+				if pt.type ~= "NL" then params[#params + 1] = pt end
+				j = j + 1
+			end
+			local groups = bSplitCommas(params)
+			for gi, g in ipairs(groups) do
+				if #g > 0 then
+					if gi > 1 then out[#out + 1] = bTok("OP", ",", t.line) end
+					if #g >= 2 and g[1].type == "NAME" and g[2].type == "NAME" then
+						out[#out + 1] = g[2]
+						out[#out + 1] = bTok("OP", ":", t.line)
+						out[#out + 1] = g[1]
+						for k = 3, #g do out[#out + 1] = g[k] end
+					else
+						bAppend(out, g)
+					end
+				end
+			end
+			out[#out + 1] = raw[j] -- the closing ")"
+			i = j + 1
+		elseif word == "for" and t.type == "KW" and nest == 0 then
+			local k = bFindBlockOpen(raw, i + 1)
+			if not k then syntaxError("expected '{' after the for header", t.line) end
+			local header = {}
+			for j = i + 1, k - 1 do
+				if raw[j].type ~= "NL" then header[#header + 1] = raw[j] end
+			end
+			header = bStripParens(header)
+			for _, ht in ipairs(header) do
+				if bIsOp(ht, ";") then
+					syntaxError("C-style for loops aren't supported: use  for i in 0..10 { }  or  for i in range(n) { }", t.line)
+				end
+			end
+			out[#out + 1] = t
+			if #header >= 2 and header[1].type == "NAME" and bIsOp(header[2], "=") then
+				-- Lua style:  for i = a, b [, step]
+				local rest = {}
+				for j = 3, #header do rest[#rest + 1] = header[j] end
+				local g = bSplitCommas(rest)
+				if #g < 2 or #g > 3 then syntaxError("for i = a, b [, step] needs 2 or 3 values", t.line) end
+				out[#out + 1] = header[1]
+				out[#out + 1] = bTok("KW", "in", t.line)
+				out[#out + 1] = bTok("NAME", "range", t.line)
+				out[#out + 1] = bTok("OP", "(", t.line)
+				bAppend(out, g[1])
+				out[#out + 1] = bTok("OP", ",", t.line)
+				out[#out + 1] = bTok("OP", "(", t.line)
+				bAppend(out, g[2])
+				out[#out + 1] = bTok("OP", ")", t.line)
+				local negative = g[3] and bIsOp(g[3][1], "-")
+				out[#out + 1] = bTok("OP", negative and "-" or "+", t.line)
+				out[#out + 1] = bTok("NUM", 1, t.line)
+				if g[3] then
+					out[#out + 1] = bTok("OP", ",", t.line)
+					bAppend(out, g[3])
+				end
+				out[#out + 1] = bTok("OP", ")", t.line)
+			else
+				local inAt, depth = nil, 0
+				for idx, ht in ipairs(header) do
+					if ht.type == "OP" and (ht.value == "(" or ht.value == "[" or ht.value == "{") then depth = depth + 1 end
+					if ht.type == "OP" and (ht.value == ")" or ht.value == "]" or ht.value == "}") then depth = depth - 1 end
+					if depth == 0 and ht.type == "KW" and ht.value == "in" and not inAt then inAt = idx end
+				end
+				if not inAt then syntaxError("expected 'in' in the for header", t.line) end
+				for idx = 1, inAt do out[#out + 1] = header[idx] end
+				local iter = {}
+				for idx = inAt + 1, #header do iter[#iter + 1] = header[idx] end
+				local dotAt, inclusive
+				depth = 0
+				for idx, ht in ipairs(iter) do
+					if ht.type == "OP" and (ht.value == "(" or ht.value == "[" or ht.value == "{") then depth = depth + 1 end
+					if ht.type == "OP" and (ht.value == ")" or ht.value == "]" or ht.value == "}") then depth = depth - 1 end
+					if depth == 0 and ht.type == "OP" and (ht.value == ".." or ht.value == "..=") and not dotAt then
+						dotAt = idx
+						inclusive = ht.value == "..="
+					end
+				end
+				if dotAt then
+					out[#out + 1] = bTok("NAME", "range", t.line)
+					out[#out + 1] = bTok("OP", "(", t.line)
+					for idx = 1, dotAt - 1 do out[#out + 1] = iter[idx] end
+					out[#out + 1] = bTok("OP", ",", t.line)
+					out[#out + 1] = bTok("OP", "(", t.line)
+					for idx = dotAt + 1, #iter do out[#out + 1] = iter[idx] end
+					out[#out + 1] = bTok("OP", ")", t.line)
+					if inclusive then
+						out[#out + 1] = bTok("OP", "+", t.line)
+						out[#out + 1] = bTok("NUM", 1, t.line)
+					end
+					out[#out + 1] = bTok("OP", ")", t.line)
+				else
+					bAppend(out, iter)
+				end
+			end
+			i = k
+		elseif word == "catch" then
+			local k = bFindBlockOpen(raw, i + 1)
+			if not k then syntaxError("expected '{' after catch", t.line) end
+			local header = {}
+			for j = i + 1, k - 1 do
+				if raw[j].type ~= "NL" then header[#header + 1] = raw[j] end
+			end
+			header = bStripParens(header)
+			out[#out + 1] = bTok("KW", "except", t.line)
+			if #header == 1 and header[1].type == "NAME" then
+				out[#out + 1] = bTok("NAME", "Exception", t.line)
+				out[#out + 1] = bTok("KW", "as", t.line)
+				out[#out + 1] = header[1]
+			elseif #header == 2 and header[1].type == "NAME" and header[2].type == "NAME" then
+				out[#out + 1] = header[1]
+				out[#out + 1] = bTok("KW", "as", t.line)
+				out[#out + 1] = header[2]
+			else
+				bAppend(out, header)
+			end
+			i = k
+		elseif word == "class" and t.type == "KW" then
+			local k = bFindBlockOpen(raw, i + 1)
+			if not k then syntaxError("expected '{' after the class header", t.line) end
+			local header = {}
+			for j = i + 1, k - 1 do
+				if raw[j].type ~= "NL" then header[#header + 1] = raw[j] end
+			end
+			out[#out + 1] = t
+			if #header == 0 or header[1].type ~= "NAME" then syntaxError("expected a class name", t.line) end
+			out[#out + 1] = header[1]
+			if #header > 1 then
+				if bIsOp(header[2], "(") then
+					for idx = 2, #header do out[#out + 1] = header[idx] end
+				elseif bIsOp(header[2], ":") or (header[2].type == "NAME" and header[2].value == "extends") then
+					out[#out + 1] = bTok("OP", "(", t.line)
+					for idx = 3, #header do out[#out + 1] = header[idx] end
+					out[#out + 1] = bTok("OP", ")", t.line)
+				else
+					syntaxError("class header: use  class Name : Base { }", t.line)
+				end
+			end
+			i = k
+		else
+			if t.type == "OP" then
+				if t.value == "(" or t.value == "[" then
+					nest = nest + 1
+				elseif t.value == "{" and bDictAfter(bPrevSig(raw, i)) then
+					nest = nest + 1
+				elseif (t.value == ")" or t.value == "]") and nest > 0 then
+					nest = nest - 1
+				elseif t.value == "}" and nest > 0 then
+					nest = nest - 1
+				end
+			end
+			out[#out + 1] = t
+			i = i + 1
+		end
+	end
+	return out
+end
+
+local B_TYPE_SKIP = { ["let"] = true, ["local"] = true, ["var"] = true, ["auto"] = true }
+
+-- Advanced shorthand: f = fn, r = return, y = yield (statement start only)
+local ADV_ALIAS_STOP = { ["="] = true, ["."] = true, ["["] = true, [","] = true, [":"] = true, ["("] = true, [")"] = true, ["+="] = true }
+local function advAlias(raw)
+	local out = {}
+	for i = 1, #raw do
+		local t = raw[i]
+		local prev = out[#out]
+		local start = prev == nil or (prev.type == "OP" and (prev.value == "{" or prev.value == "}" or prev.value == ";")) or prev.line < t.line
+		local nx = raw[i + 1]
+		if t.type == "NAME" and start and nx then
+			if t.value == "f" and nx.type == "NAME" and bIsOp(raw[i + 2], "(") then
+				t = bTok("NAME", "fn", t.line)
+			elseif (t.value == "r" or t.value == "y") and not (nx.type == "OP" and ADV_ALIAS_STOP[nx.value]) and not (nx.type == "OP" and nx.value == "=") then
+				t = bTok("KW", t.value == "r" and "return" or "yield", t.line)
+			end
+		end
+		out[#out + 1] = t
+	end
+	return out
+end
+
+local function basicToTokens(src, adv)
+	local rawL = bRawLex(src)
+	if adv then rawL = advAlias(rawL) end
+	local raw = bPrepass(rawL)
+	local out = {}
+	local stack = {}
+	local stmtStart = true
+	local n = #raw
+	local i = 1
+
+	local function last() return out[#out] end
+	local function emit(tp, val, ln)
+		out[#out + 1] = { type = tp, value = val, line = ln }
+	end
+	local function endStatement(ln)
+		local l = last()
+		if l and l.type ~= "NEWLINE" and l.type ~= "INDENT" and l.type ~= "DEDENT" then emit("NEWLINE", nil, ln) end
+		stmtStart = true
+	end
+	local function nextSig(from)
+		local j = from
+		while raw[j] and raw[j].type == "NL" do j = j + 1 end
+		return raw[j]
+	end
+
+	while i <= n do
+		local t = raw[i]
+		local tp, v, ln = t.type, t.value, t.line
+		local top = stack[#stack]
+		if tp == "EOF" then
+			break
+		elseif tp == "NL" then
+			if #stack == 0 or top == "B" then
+				local nx = nextSig(i)
+				local l = last()
+				local keep = true
+				if nx and nx.type == "OP" and (nx.value == "{" or nx.value == "." or nx.value == "|>" or nx.value == "?" or nx.value == "??") then keep = false end
+				if nx and (nx.type == "NAME" or nx.type == "KW") and (nx.value == "else" or nx.value == "elseif" or nx.value == "elif" or nx.value == "except" or nx.value == "finally") then keep = false end
+				if l == nil or l.type == "NEWLINE" or l.type == "INDENT" or l.type == "DEDENT" then keep = false end
+				if l and l.type == "OP" and not (l.value == ")" or l.value == "]" or l.value == "}") then keep = false end
+				if l and l.type == "KW" and (l.value == "and" or l.value == "or" or l.value == "not" or l.value == "in" or l.value == "is") then keep = false end
+				if keep then
+					emit("NEWLINE", nil, ln)
+					stmtStart = true
+				end
+			end
+		elseif tp == "OP" then
+			if v == ";" then
+				if #stack == 0 or top == "B" then
+					endStatement(ln)
+				else
+					syntaxError("unexpected ';'", ln)
+				end
+			elseif v == "{" then
+				local prev = bPrevSig(raw, i)
+				if i > 1 and prev and bDictAfter(prev) then
+					emit("OP", "{", ln)
+					stack[#stack + 1] = "D"
+					stmtStart = false
+				else
+					emit("OP", ":", ln)
+					emit("NEWLINE", nil, ln)
+					emit("INDENT", nil, ln)
+					stack[#stack + 1] = "B"
+					stmtStart = true
+				end
+			elseif v == "}" then
+				if top == "B" then
+					stack[#stack] = nil
+					local l = last()
+					if l and l.type == "INDENT" then
+						emit("KW", "pass", ln)
+						emit("NEWLINE", nil, ln)
+					elseif l and l.type ~= "NEWLINE" and l.type ~= "DEDENT" then
+						emit("NEWLINE", nil, ln)
+					end
+					emit("DEDENT", nil, ln)
+					stmtStart = true
+				elseif top == "D" then
+					stack[#stack] = nil
+					emit("OP", "}", ln)
+					stmtStart = false
+				else
+					syntaxError("unexpected '}'", ln)
+				end
+			elseif v == "(" or v == "[" then
+				stack[#stack + 1] = v
+				emit("OP", v, ln)
+				stmtStart = false
+			elseif v == ")" or v == "]" then
+				stack[#stack] = nil
+				emit("OP", v, ln)
+				stmtStart = false
+			elseif v == "++" or v == "--" then
+				emit("OP", v == "++" and "+=" or "-=", ln)
+				emit("NUM", 1, ln)
+				stmtStart = false
+			elseif v == "&&" then
+				emit("KW", "and", ln)
+				stmtStart = false
+			elseif v == "||" then
+				emit("KW", "or", ln)
+				stmtStart = false
+			elseif v == "!" then
+				emit("KW", "not", ln)
+				stmtStart = false
+			elseif v == ".." then
+				emit("OP", "+", ln)
+				stmtStart = false
+			elseif v == "..=" then
+				syntaxError("'..=' only works in a for header, e.g.  for i in 1..=10 { }", ln)
+			else
+				emit("OP", v, ln)
+				stmtStart = false
+			end
+		elseif tp == "NAME" or tp == "KW" then
+			if v == "else" then
+				local nx = raw[i + 1]
+				if nx and nx.type == "KW" and nx.value == "if" then
+					emit("KW", "elif", ln)
+					i = i + 1
+				else
+					emit("KW", "else", ln)
+				end
+				stmtStart = false
+			elseif v == "elseif" then
+				emit("KW", "elif", ln)
+				stmtStart = false
+			elseif v == "loop" and stmtStart then
+				emit("KW", "while", ln)
+				emit("KW", "True", ln)
+				stmtStart = false
+			elseif v == "throw" then
+				emit("KW", "raise", ln)
+				stmtStart = false
+			elseif v == "null" or v == "nil" then
+				emit("KW", "None", ln)
+				stmtStart = false
+			elseif v == "true" then
+				emit("KW", "True", ln)
+				stmtStart = false
+			elseif v == "false" then
+				emit("KW", "False", ln)
+				stmtStart = false
+			elseif v == "div" then
+				local nx = raw[i + 1]
+				if nx and nx.type == "OP" and nx.value == "=" then
+					emit("OP", "//=", ln)
+					i = i + 1
+				else
+					emit("OP", "//", ln)
+				end
+				stmtStart = false
+			elseif stmtStart and B_TYPE_SKIP[v] and tp == "NAME" then
+				-- let / local / var / auto just introduce a name: drop the word
+				stmtStart = true
+			elseif stmtStart and tp == "NAME" and v == "const" then
+				if raw[i + 1] and raw[i + 1].type == "NAME" and raw[i + 2] and raw[i + 2].type == "NAME" then
+					emit("NAME", "const", ln)
+					emit("NAME", raw[i + 2].value, ln)
+					emit("OP", ":", ln)
+					emit("NAME", raw[i + 1].value, ln)
+					i = i + 2
+				else
+					emit("NAME", "const", ln)
+				end
+				stmtStart = false
+			elseif stmtStart and tp == "NAME" and v ~= "match" and v ~= "case" and raw[i + 1] and raw[i + 1].type == "NAME" and not B_TYPE_SKIP[raw[i + 1].value] then
+				-- C++ style declaration:  int x = 5;   Dog d = Dog();
+				emit("NAME", raw[i + 1].value, ln)
+				emit("OP", ":", ln)
+				emit("NAME", v, ln)
+				i = i + 1
+				stmtStart = false
+			else
+				emit(tp, v, ln)
+				stmtStart = false
+			end
+		else
+			emit(tp, v, ln)
+			stmtStart = false
+		end
+		i = i + 1
+	end
+	if #stack > 0 then
+		syntaxError("missing '}' (" .. #stack .. " unclosed)", raw[n] and raw[n].line or 1)
+	end
+	local l = last()
+	if l and l.type ~= "NEWLINE" and l.type ~= "DEDENT" then emit("NEWLINE", nil, raw[n] and raw[n].line or 1) end
+	emit("EOF", nil, raw[n] and raw[n].line or 1)
+	return out
+end
+
+-- ---------------------------------------------------------------------
+--  Advanced: obfuscated-looking Basic code (renamed names, escaped text,
+--  arithmetic numbers, dead code, minified braces).  It is still plain Basic,
+--  so it runs through the same parser; the converter just rewrites it.
+-- ---------------------------------------------------------------------
+local function advNumText(x)
+	for _, fmt in ipairs({ "%.15g", "%.16g", "%.17g" }) do
+		local s = string.format(fmt, x)
+		if tonumber(s) == x then return s end
+	end
+	return tostring(x)
+end
+
+local function advBlockBody(tokens)
+	-- which names may be renamed?  (declared by the program, never used as attributes / keywords)
+	local declared, excluded = {}, {}
+	local n = #tokens
+	local function isName(t) return t and t.type == "NAME" end
+	local function isOp(t, v) return t and t.type == "OP" and t.value == v end
+
+	-- pass 1: names used after "." or as keyword arguments can never be renamed
+	local depth = 0
+	local dynamicKwargs = false -- f(**d) can pass parameter names as text, so keep parameter names
+	for idx = 1, n do
+		local t = tokens[idx]
+		if t.type == "OP" then
+			if t.value == "**" and (isOp(tokens[idx - 1], "(") or isOp(tokens[idx - 1], ",")) then dynamicKwargs = true end
+			if t.value == "(" or t.value == "[" or t.value == "{" then depth = depth + 1 end
+			if t.value == ")" or t.value == "]" or t.value == "}" then depth = depth - 1 end
+		elseif t.type == "NAME" then
+			if isOp(tokens[idx - 1], ".") then excluded[t.value] = true end
+			if depth > 0 and isOp(tokens[idx + 1], "=") and (isOp(tokens[idx - 1], "(") or isOp(tokens[idx - 1], ",")) then
+				excluded[t.value] = true
+			end
+			if t.value:sub(1, 2) == "__" or t.value == "const" or t.value == "match" or t.value == "case" then excluded[t.value] = true end
+		end
+	end
+
+	-- pass 2: collect declarations, remembering whether we are directly inside a class body
+	local blockKinds = {}
+	local lineFirst = nil
+	local lineStart = 1
+	local idx = 1
+	local function inClass() return blockKinds[#blockKinds] == "class" end
+	local function declare(name)
+		if inClass() then excluded[name] = true else declared[name] = true end
+	end
+	while idx <= n do
+		local t = tokens[idx]
+		if t.type == "NEWLINE" or t.type == "INDENT" or t.type == "DEDENT" then
+			if t.type == "INDENT" then
+				blockKinds[#blockKinds + 1] = (lineFirst and lineFirst.type == "KW" and lineFirst.value == "class") and "class" or "other"
+			elseif t.type == "DEDENT" then
+				blockKinds[#blockKinds] = nil
+			end
+			if t.type ~= "INDENT" then lineFirst = nil end
+			lineStart = idx + 1
+			idx = idx + 1
+		else
+			if lineFirst == nil then lineFirst = t end
+			if t.type == "KW" and (t.value == "def" or t.value == "class") and isName(tokens[idx + 1]) then
+				local nm = tokens[idx + 1].value
+				if t.value == "def" and inClass() then excluded[nm] = true else declare(nm) end
+				if t.value == "def" and isOp(tokens[idx + 2], "(") then
+					local j, d = idx + 3, 1
+					while tokens[j] and d > 0 do
+						local pt = tokens[j]
+						if pt.type == "OP" and (pt.value == "(" or pt.value == "[" or pt.value == "{") then d = d + 1 end
+						if pt.type == "OP" and (pt.value == ")" or pt.value == "]" or pt.value == "}") then d = d - 1 end
+						if d == 1 and pt.type == "NAME" and (isOp(tokens[j - 1], "(") or isOp(tokens[j - 1], ",") or isOp(tokens[j - 1], "*") or isOp(tokens[j - 1], "**")) and (isOp(tokens[j + 1], ",") or isOp(tokens[j + 1], ")") or isOp(tokens[j + 1], ":")) then
+							if dynamicKwargs then excluded[pt.value] = true else declared[pt.value] = true end
+						end
+						j = j + 1
+					end
+				end
+			elseif t.type == "KW" and t.value == "for" then
+				local j = idx + 1
+				while tokens[j] and not (tokens[j].type == "KW" and tokens[j].value == "in") and tokens[j].type ~= "NEWLINE" do
+					if isName(tokens[j]) and not isOp(tokens[j - 1], ".") and (isOp(tokens[j + 1], ",") or (tokens[j + 1] and tokens[j + 1].type == "KW" and tokens[j + 1].value == "in")) then
+						declare(tokens[j].value)
+					end
+					j = j + 1
+				end
+			elseif t.type == "KW" and t.value == "lambda" then
+				local j = idx + 1
+				while tokens[j] and not isOp(tokens[j], ":") and tokens[j].type ~= "NEWLINE" do
+					if isName(tokens[j]) and (isOp(tokens[j - 1], ",") or (tokens[j - 1].type == "KW" and tokens[j - 1].value == "lambda")) and not isOp(tokens[j + 1], "=") then
+						declared[tokens[j].value] = true
+					end
+					j = j + 1
+				end
+			end
+			idx = idx + 1
+		end
+	end
+	-- pass 3: assignment targets at the start of each logical line
+	do
+		blockKinds = {}
+		lineFirst = nil
+		local i = 1
+		local atStart = true
+		while i <= n do
+			local t = tokens[i]
+			if t.type == "NEWLINE" or t.type == "INDENT" or t.type == "DEDENT" then
+				if t.type == "INDENT" then
+					blockKinds[#blockKinds + 1] = (lineFirst and lineFirst.type == "KW" and lineFirst.value == "class") and "class" or "other"
+				elseif t.type == "DEDENT" then
+					blockKinds[#blockKinds] = nil
+				end
+				if t.type ~= "INDENT" then lineFirst = nil end
+				atStart = true
+				i = i + 1
+			elseif atStart and (t.type == "KW" or (t.type == "NAME" and (t.value == "match" or t.value == "case"))) then
+				-- lines that start with a keyword (if / for / except / def ...) declare nothing here
+				atStart = false
+				lineFirst = lineFirst or t
+				i = i + 1
+			elseif atStart then
+				atStart = false
+				lineFirst = lineFirst or t
+				local j, d, names = i, 0, {}
+				local found = false
+				while tokens[j] and tokens[j].type ~= "NEWLINE" and tokens[j].type ~= "INDENT" and tokens[j].type ~= "DEDENT" do
+					local tj = tokens[j]
+					if tj.type == "OP" then
+						if tj.value == "(" or tj.value == "[" or tj.value == "{" then d = d + 1 end
+						if tj.value == ")" or tj.value == "]" or tj.value == "}" then d = d - 1 end
+						if d == 0 and (tj.value == "=" or tj.value == "+=" or tj.value == "-=" or tj.value == "*=" or tj.value == "/=" or tj.value == "%=" or tj.value == "//=" or tj.value == "**=") then
+							found = true
+							break
+						end
+						if d == 0 and tj.value == ":" then
+							found = true -- annotation: only the names before the colon are targets
+							break
+						end
+					elseif tj.type == "KW" and d == 0 and (tj.value == "if" or tj.value == "while" or tj.value == "for" or tj.value == "def" or tj.value == "class" or tj.value == "return" or tj.value == "import" or tj.value == "from" or tj.value == "lambda") then
+						break
+					elseif tj.type == "NAME" and d == 0 and not isOp(tokens[j - 1], ".") then
+						local nx = tokens[j + 1]
+						if not (isOp(nx, ".") or isOp(nx, "(") or isOp(nx, "[")) then names[#names + 1] = tj.value end
+					end
+					j = j + 1
+				end
+				if found then
+					local inCls = blockKinds[#blockKinds] == "class"
+					for _, nm in ipairs(names) do
+						if inCls then excluded[nm] = true else declared[nm] = true end
+					end
+				end
+			else
+				i = i + 1
+			end
+		end
+	end
+	return declared, excluded
+end
+
+local function advEncode(tokens, seed)
+	local declared, excluded = advBlockBody(tokens)
+	local state = ((seed or 1) * 7919 + 17) % 2147483647
+	if state <= 0 then state = 1 end
+	local function rnd(lo, hi)
+		state = (state * 48271) % 2147483647
+		return lo + (state % (hi - lo + 1))
+	end
+	local newName, used = {}, {}
+	local hexDigits = "0123456789abcdef"
+	local function mangle(name)
+		if newName[name] then return newName[name] end
+		local candidate
+		repeat
+			local parts = {}
+			for _ = 1, 4 do
+				local d = rnd(1, 16)
+				parts[#parts + 1] = hexDigits:sub(d, d)
+			end
+			candidate = "_0x" .. table.concat(parts)
+		until not used[candidate]
+		used[candidate] = true
+		newName[name] = candidate
+		return candidate
+	end
+	local function renamable(name) return declared[name] and not excluded[name] end
+
+	local function renameSource(src)
+		return (src:gsub("([%.]?)([%a_][%w_]*)", function(dot, word)
+			if dot == "." then return dot .. word end
+			if renamable(word) then return mangle(word) end
+			return word
+		end))
+	end
+
+	local function escapeText(s)
+		local parts = {}
+		for idx = 1, #s do parts[#parts + 1] = string.format("\\x%02x", s:byte(idx)) end
+		return table.concat(parts)
+	end
+
+	local function numberText(x)
+		if x == math.floor(x) and x >= 0 and x < 1073741824 then
+			if x < 8 then
+				local k = rnd(1, 9)
+				return string.format("(0x%x - 0x%x)", x + k, k)
+			end
+			local a = rnd(2, 7)
+			local b = math.floor(x / a)
+			local c = x - a * b
+			return string.format("(0x%x * 0x%x + 0x%x)", a, b, c)
+		end
+		return advNumText(x)
+	end
+
+	-- opaque dead code, inserted between top-level statements
+	local function junk()
+		local a, b = rnd(5, 40), rnd(5, 40)
+		local nm1, nm2 = mangle("__junk" .. rnd(1, 99999)), mangle("__junk" .. rnd(1, 99999))
+		return string.format("if (0x%x * 0x%x == 0x%x) { %s = [0x%x, 0x%x]; %s = %s }", a, b, a * b + rnd(1, 9), nm1, rnd(1, 255), rnd(1, 255), nm2, nm1)
+	end
+
+	-- print the token stream as brace code
+	local out = {}
+	local prevWord = false
+	local indentDepth = 0
+	local col = 0
+	local function put(text, isWord)
+		if isWord and prevWord then text = " " .. text end
+		out[#out + 1] = text
+		col = col + #text
+		prevWord = isWord
+	end
+	local count = #tokens
+	local i = 1
+	local statements = 0
+	local inCase = false -- numbers inside "case ..." patterns must stay plain literals
+	while i <= count do
+		local t = tokens[i]
+		local tp, v = t.type, t.value
+		if tp == "EOF" then
+			break
+		elseif tp == "OP" and v == ":" and tokens[i + 1] and tokens[i + 1].type == "NEWLINE" and tokens[i + 2] and tokens[i + 2].type == "INDENT" then
+			put("{", false)
+			inCase = false
+			indentDepth = indentDepth + 1
+			i = i + 2
+		elseif tp == "NEWLINE" then
+			local nx = tokens[i + 1]
+			if nx and nx.type == "DEDENT" then
+				-- the closing brace ends the statement
+			elseif nx and nx.type ~= "EOF" then
+				put(";", false)
+				statements = statements + 1
+				local afterDeco = false
+				do
+					local k = i - 1
+					while k >= 1 and tokens[k].type ~= "NEWLINE" and tokens[k].type ~= "INDENT" and tokens[k].type ~= "DEDENT" do k = k - 1 end
+					local ft = tokens[k + 1]
+					if ft and ft.value == "@" then afterDeco = true end
+				end
+				if indentDepth == 0 and not afterDeco and rnd(1, 4) == 1 then
+					put(junk() .. ";", false)
+				end
+			elseif nx == nil or nx.type == "EOF" then
+				put(";", false)
+			end
+			if col > 90 then
+				out[#out + 1] = "\n"
+				col = 0
+			end
+		elseif tp == "DEDENT" then
+			put("}", false)
+			indentDepth = indentDepth - 1
+		elseif tp == "INDENT" then
+			put("{", false)
+			indentDepth = indentDepth + 1
+		elseif tp == "KW" then
+			put(v, true)
+		elseif tp == "OP" then
+			if v == "//" then
+				put(" div ", false)
+			elseif v == "//=" then
+				put(" div=", false)
+			else
+				put(v, false)
+			end
+		elseif tp == "NAME" then
+			local isAttr = tokens[i - 1] and tokens[i - 1].type == "OP" and tokens[i - 1].value == "."
+			if not isAttr and renamable(v) then v = mangle(v) end
+			if v == "case" then
+				local pt = tokens[i - 1]
+				if pt == nil or pt.type == "NEWLINE" or pt.type == "INDENT" or pt.type == "DEDENT" then inCase = true end
+			end
+			put(v, true)
+		elseif tp == "NUM" then
+			if inCase then put(advNumText(v), true) else put(numberText(v), true) end
+		elseif tp == "STR" then
+			put('"' .. escapeText(v) .. '"', false)
+		elseif tp == "FSTR" then
+			local pieces = {}
+			for _, part in ipairs(v) do
+				if part.kind == "text" then
+					pieces[#pieces + 1] = (escapeText(part.s):gsub("\\x7b", "{{"):gsub("\\x7d", "}}"))
+				else
+					local piece = "{" .. renameSource(part.src)
+					if part.conv then piece = piece .. "!" .. part.conv end
+					if part.spec and part.spec ~= "" then piece = piece .. ":" .. part.spec end
+					pieces[#pieces + 1] = piece .. "}"
+				end
+			end
+			put('f"' .. table.concat(pieces) .. '"', true)
+		end
+		i = i + 1
+	end
+	local body = table.concat(out)
+	return "#aether obf " .. tostring(seed or 0) .. "\n" .. body .. "\n"
+end
+
+-- reads the "#aether ..." header: dialect ("py", "basic", "advanced"), seed, body
+local function readHeader(source)
+	local head = source:match("^%s*(#!?%s*[aA]ether[^\n]*)")
+	if not head then return "py", 0, source, false end
+	local word, seed = head:match("^#!?%s*[aA]ether%s+(%a+)%s*(%d*)")
+	local body = source:gsub("^%s*#!?%s*[aA]ether[^\n]*\n?", "", 1)
+	if word == "basic" then return "basic", 0, body, true end
+	if word == "obf" then return "obf", tonumber(seed) or 0, (source:gsub("^%s*#!?%s*[aA]ether%s+%a+%s*%d*", "", 1)), true end
+	if word == "advanced" or word == "adv" then
+		-- the glyphs may sit on the same line if the text was pasted flattened
+		local rest = source:gsub("^%s*#!?%s*[aA]ether%s+%a+%s*%d*", "", 1)
+		return "advanced", tonumber(seed) or 0, rest, true
+	end
+	return "py", 0, source, true
+end
 
 -- =====================================================================
 --  PARSER  (tokens -> syntax tree)
 -- =====================================================================
 local COMPARE_OPS = { ["<"] = true, [">"] = true, ["<="] = true, [">="] = true, ["=="] = true, ["!="] = true }
-local AUG_OPS = { ["+="] = "+", ["-="] = "-", ["*="] = "*", ["/="] = "/", ["//="] = "//", ["%="] = "%", ["**="] = "**" }
+local AUG_OPS = { ["+="] = "+", ["-="] = "-", ["*="] = "*", ["/="] = "/", ["//="] = "//", ["%="] = "%", ["**="] = "**",
+	["|="] = "|", ["&="] = "&", ["^="] = "^", ["<<="] = "<<", [">>="] = ">>", ["??="] = "??" }
+local ADV_AUG = { ["|="] = true, ["&="] = true, ["^="] = true, ["<<="] = true, [">>="] = true, ["??="] = true }
 
-local function parseProgram(tokenList)
+local function parseProgram(tokenList, adv)
 	local tokens = tokenList
 	local pos = 1
+	local genFlag, defDepth = false, 0
 
 	local parseExpr, parseOr, parsePostfix, parseBlock, parseStatementInto, parseExprList
 
@@ -426,6 +1369,12 @@ local function parseProgram(tokenList)
 		local t = tokens[pos]
 		pos = pos + 1
 		return t
+	end
+
+	local function needAdv(what, tok)
+		if not adv then
+			syntaxError(what .. " is part of the Advanced stage: start the code with  #aether advanced", (tok or tokens[pos]).line)
+		end
 	end
 
 	local function describe(tok)
@@ -600,6 +1549,10 @@ local function parseProgram(tokenList)
 			end
 			return { t = "FStr", parts = parts, line = tok.line }
 		elseif tp == "NAME" then
+			if adv and isOp("=>") then
+				advance()
+				return { t = "Lambda", params = { { kind = "pos", name = tok.value } }, body = parseExpr(), line = tok.line }
+			end
 			return { t = "Name", name = tok.value, line = tok.line }
 		elseif tp == "KW" then
 			if tok.value == "True" then return { t = "Const", v = true, line = tok.line } end
@@ -616,6 +1569,22 @@ local function parseProgram(tokenList)
 		elseif tp == "OP" then
 			local v = tok.value
 			if v == "(" then
+				if adv then
+					-- arrow lambda:  (a, b) => a + b
+					local j, d = pos, 1
+					while tokens[j] and tokens[j].type ~= "EOF" and d > 0 do
+						local tj = tokens[j]
+						if tj.type == "OP" and (tj.value == "(" or tj.value == "[" or tj.value == "{") then d = d + 1 end
+						if tj.type == "OP" and (tj.value == ")" or tj.value == "]" or tj.value == "}") then d = d - 1 end
+						j = j + 1
+					end
+					if d == 0 and tokens[j] and tokens[j].type == "OP" and tokens[j].value == "=>" then
+						local params = parseParams(false)
+						expectOp(")")
+						expectOp("=>")
+						return { t = "Lambda", params = params, body = parseExpr(), line = tok.line }
+					end
+				end
 				if acceptOp(")") then return { t = "Tuple", items = {}, line = tok.line } end
 				local first = parseExpr()
 				if isKw("for") then
@@ -718,6 +1687,14 @@ local function parseProgram(tokenList)
 		elseif tok.type == "OP" and tok.value == "+" then
 			advance()
 			return { t = "Pos", e = parseUnary(), line = tok.line }
+		elseif tok.type == "OP" and tok.value == "~" then
+			needAdv("the ~ operator", tok)
+			advance()
+			return { t = "Invert", e = parseUnary(), line = tok.line }
+		elseif tok.type == "KW" and tok.value == "await" then
+			needAdv("await", tok)
+			advance()
+			return { t = "Await", e = parseUnary(), line = tok.line }
 		end
 		return parsePower()
 	end
@@ -750,8 +1727,45 @@ local function parseProgram(tokenList)
 		return left
 	end
 
-	local function parseCompare()
+	local function parseShift()
 		local left = parseArith()
+		while isOp("<<") or isOp(">>") do
+			local tok = advance()
+			needAdv("the " .. tok.value .. " operator", tok)
+			left = { t = "BinOp", op = tok.value, l = left, r = parseArith(), line = tok.line }
+		end
+		return left
+	end
+	local function parseBitAnd()
+		local left = parseShift()
+		while isOp("&") do
+			local tok = advance()
+			needAdv("the & operator", tok)
+			left = { t = "BinOp", op = "&", l = left, r = parseShift(), line = tok.line }
+		end
+		return left
+	end
+	local function parseBitXor()
+		local left = parseBitAnd()
+		while isOp("^") do
+			local tok = advance()
+			needAdv("the ^ operator", tok)
+			left = { t = "BinOp", op = "^", l = left, r = parseBitAnd(), line = tok.line }
+		end
+		return left
+	end
+	local function parseBitOr()
+		local left = parseBitXor()
+		while isOp("|") do
+			local tok = advance()
+			needAdv("the | operator", tok)
+			left = { t = "BinOp", op = "|", l = left, r = parseBitXor(), line = tok.line }
+		end
+		return left
+	end
+
+	local function parseCompare()
+		local left = parseBitOr()
 		local ops, rights
 		while true do
 			local tok = peek()
@@ -774,7 +1788,7 @@ local function parseProgram(tokenList)
 			ops = ops or {}
 			rights = rights or {}
 			ops[#ops + 1] = op
-			rights[#rights + 1] = parseArith()
+			rights[#rights + 1] = parseBitOr()
 		end
 		if not ops then return left end
 		return { t = "Compare", first = left, ops = ops, rest = rights, line = peek().line }
@@ -807,15 +1821,59 @@ local function parseProgram(tokenList)
 		return left
 	end
 
+	local function parseCoalesce()
+		local left = parseOr()
+		while isOp("??") do
+			local tok = advance()
+			needAdv("the ?? operator", tok)
+			left = { t = "Coalesce", l = left, r = parseOr(), line = tok.line }
+		end
+		return left
+	end
+
+	local function parsePipe()
+		local left = parseCoalesce()
+		while isOp("|>") do
+			local tok = advance()
+			needAdv("the |> pipe", tok)
+			local right = parseCoalesce()
+			local args = { { kind = "pos", value = left } }
+			if right.t == "Call" then
+				for _, a in ipairs(right.args) do args[#args + 1] = a end
+				left = { t = "Call", fn = right.fn, args = args, line = tok.line }
+			else
+				left = { t = "Call", fn = right, args = args, line = tok.line }
+			end
+		end
+		return left
+	end
+
 	parseExpr = function()
 		local tok = peek()
+		if tok.type == "KW" and tok.value == "yield" then
+			needAdv("yield", tok)
+			if defDepth == 0 then fail("'yield' outside a function", tok) end
+			advance()
+			genFlag = true
+			local node = { t = "Yield", line = tok.line }
+			if acceptKw("from") then node.from = true end
+			if not atExprEnd() then node.e = parseExprList() end
+			return node
+		end
 		if tok.type == "KW" and tok.value == "lambda" then
 			advance()
 			local params = parseParams(true)
 			expectOp(":")
 			return { t = "Lambda", params = params, body = parseExpr(), line = tok.line }
 		end
-		local e = parseOr()
+		local e = parsePipe()
+		if isOp("?") then
+			local qtok = advance()
+			needAdv("the ?: operator", qtok)
+			local a = parseExpr()
+			expectOp(":")
+			return { t = "IfExp", cond = e, a = a, b = parseExpr(), line = qtok.line }
+		end
 		if isKw("if") then
 			local line = advance().line
 			local cond = parseOr()
@@ -825,13 +1883,21 @@ local function parseProgram(tokenList)
 		return e
 	end
 
+	local function parseListItem()
+		if adv and isOp("*") then
+			local tok = advance()
+			return { t = "Starred", e = parsePostfix(), line = tok.line }
+		end
+		return parseExpr()
+	end
+
 	parseExprList = function()
-		local first = parseExpr()
+		local first = parseListItem()
 		if not isOp(",") then return first end
 		local items = { first }
 		while acceptOp(",") do
 			if atExprEnd() then break end
-			items[#items + 1] = parseExpr()
+			items[#items + 1] = parseListItem()
 		end
 		return { t = "Tuple", items = items, line = first.line }
 	end
@@ -842,6 +1908,7 @@ local function parseProgram(tokenList)
 	local function validateTarget(node)
 		local tp = node.t
 		if tp == "Name" or tp == "Attr" or tp == "Index" then return end
+		if tp == "Starred" then return validateTarget(node.e) end
 		if tp == "Tuple" or tp == "List" then
 			for _, item in ipairs(node.items) do validateTarget(item) end
 			return
@@ -924,8 +1991,10 @@ local function parseProgram(tokenList)
 					if acceptKw("from") then parseExpr() end
 				end
 				return { t = "Raise", exc = exc, line = line }
-			elseif k == "with" or k == "yield" or k == "async" or k == "await" then
-				fail("'" .. k .. "' is not supported in Aether", tok)
+			elseif k == "with" then
+				fail("'with' is not supported in Aether", tok)
+			elseif k == "async" then
+				fail("'async' must come right before 'fn'", tok)
 			end
 		end
 
@@ -961,6 +2030,7 @@ local function parseProgram(tokenList)
 		end
 		local t2 = peek()
 		if t2.type == "OP" and AUG_OPS[t2.value] then
+			if ADV_AUG[t2.value] then needAdv("the " .. t2.value .. " operator", t2) end
 			advance()
 			validateTarget(first)
 			if first.t == "Tuple" then fail("illegal expression for augmented assignment", t2) end
@@ -1057,7 +2127,7 @@ local function parseProgram(tokenList)
 		return { t = "For", target = target, iter = iter, body = body, orelse = orelse, line = line }
 	end
 
-	local function parseDef()
+	local function parseDef(isAsync)
 		local line = advance().line
 		local name = expectName()
 		expectOp("(")
@@ -1065,7 +2135,185 @@ local function parseProgram(tokenList)
 		expectOp(")")
 		local ret
 		if acceptOp("->") then ret = parseExpr() end
-		return { t = "Def", name = name, params = params, ret = ret, body = parseBlock(), line = line }
+		local savedGen = genFlag
+		genFlag = false
+		defDepth = defDepth + 1
+		local body = parseBlock()
+		defDepth = defDepth - 1
+		local isGen = genFlag
+		genFlag = savedGen
+		if isAsync and isGen then syntaxError("async generators are not supported", line) end
+		return { t = "Def", name = name, params = params, ret = ret, body = body, isGen = isGen, isAsync = isAsync, line = line }
+	end
+
+	-- ---------------------------------------------------------------
+	--  match / case patterns (Advanced)
+	-- ---------------------------------------------------------------
+	local parsePatternTop
+
+	local function parsePatternAtom()
+		local tok = peek()
+		local tp, v = tok.type, tok.value
+		if tp == "NUM" then
+			advance()
+			return { t = "PVal", e = { t = "Num", v = v, line = tok.line } }
+		elseif tp == "STR" then
+			advance()
+			local s = v
+			while peek().type == "STR" do s = s .. advance().value end
+			return { t = "PVal", e = { t = "Str", v = s, line = tok.line } }
+		elseif tp == "OP" and v == "-" and tokens[pos + 1].type == "NUM" then
+			advance()
+			local num = advance()
+			return { t = "PVal", e = { t = "Num", v = -num.value, line = tok.line } }
+		elseif tp == "KW" and (v == "None" or v == "True" or v == "False") then
+			advance()
+			local value = NONE
+			if v == "True" then value = true elseif v == "False" then value = false end
+			return { t = "PVal", e = { t = "Const", v = value, line = tok.line } }
+		elseif tp == "NAME" then
+			advance()
+			if v == "_" and not isOp("(") then return { t = "PWild" } end
+			if isOp(".") then
+				local e = { t = "Name", name = v, line = tok.line }
+				while acceptOp(".") do e = { t = "Attr", obj = e, name = expectName(), line = tok.line } end
+				if isOp("(") then
+					advance()
+					local node = { t = "PCls", cls = e, args = {}, kws = {}, kwOrder = {} }
+					while not isOp(")") do
+						if peek().type == "NAME" and tokens[pos + 1].type == "OP" and tokens[pos + 1].value == "=" then
+							local kname = advance().value
+							advance()
+							node.kws[kname] = parsePatternTop()
+							node.kwOrder[#node.kwOrder + 1] = kname
+						else
+							node.args[#node.args + 1] = parsePatternTop()
+						end
+						if not acceptOp(",") then break end
+					end
+					expectOp(")")
+					return node
+				end
+				return { t = "PVal", e = e }
+			end
+			if isOp("(") then
+				advance()
+				local node = { t = "PCls", cls = { t = "Name", name = v, line = tok.line }, args = {}, kws = {}, kwOrder = {} }
+				while not isOp(")") do
+					if peek().type == "NAME" and tokens[pos + 1].type == "OP" and tokens[pos + 1].value == "=" then
+						local kname = advance().value
+						advance()
+						node.kws[kname] = parsePatternTop()
+						node.kwOrder[#node.kwOrder + 1] = kname
+					else
+						node.args[#node.args + 1] = parsePatternTop()
+					end
+					if not acceptOp(",") then break end
+				end
+				expectOp(")")
+				return node
+			end
+			return { t = "PCap", name = v }
+		elseif tp == "OP" and (v == "[" or v == "(") then
+			advance()
+			local closer = v == "[" and "]" or ")"
+			local items, star = {}, nil
+			local sawComma = false
+			while not isOp(closer) do
+				if isOp("*") then
+					advance()
+					local nm = expectName()
+					if star then fail("only one starred name is allowed in a pattern", tok) end
+					star = #items + 1
+					items[#items + 1] = { t = "PStar", name = nm }
+				else
+					items[#items + 1] = parsePatternTop()
+				end
+				if acceptOp(",") then sawComma = true else break end
+			end
+			expectOp(closer)
+			if v == "(" and #items == 1 and not sawComma and not star then return items[1] end
+			return { t = "PSeq", items = items, star = star }
+		elseif tp == "OP" and v == "{" then
+			advance()
+			local node = { t = "PMap", keys = {}, pats = {} }
+			while not isOp("}") do
+				if acceptOp("**") then
+					node.rest = expectName()
+				else
+					local ktok = peek()
+					local keyNode
+					if ktok.type == "STR" then
+						advance()
+						keyNode = { t = "Str", v = ktok.value, line = ktok.line }
+					elseif ktok.type == "NUM" then
+						advance()
+						keyNode = { t = "Num", v = ktok.value, line = ktok.line }
+					else
+						fail("mapping patterns need text or number keys", ktok)
+					end
+					expectOp(":")
+					node.keys[#node.keys + 1] = keyNode
+					node.pats[#node.pats + 1] = parsePatternTop()
+				end
+				if not acceptOp(",") then break end
+			end
+			expectOp("}")
+			return node
+		end
+		fail("invalid pattern near " .. describe(tok), tok)
+	end
+
+	local function parsePatternOr()
+		local first = parsePatternAtom()
+		if not isOp("|") then return first end
+		local alts = { first }
+		while acceptOp("|") do alts[#alts + 1] = parsePatternAtom() end
+		return { t = "POr", alts = alts }
+	end
+
+	parsePatternTop = function()
+		local p = parsePatternOr()
+		if isKw("as") then
+			advance()
+			p = { t = "PAs", pat = p, name = expectName() }
+		end
+		return p
+	end
+
+	local function matchAhead()
+		local i = pos + 1
+		while tokens[i] and tokens[i].type ~= "NEWLINE" and tokens[i].type ~= "EOF" do i = i + 1 end
+		local colon, nl, ind, case = tokens[i - 1], tokens[i], tokens[i + 1], tokens[i + 2]
+		return colon and colon.type == "OP" and colon.value == ":" and nl and nl.type == "NEWLINE" and ind and ind.type == "INDENT" and case and case.type == "NAME" and case.value == "case"
+	end
+
+	local function parseMatch()
+		local line = advance().line
+		local subject = parseExprList()
+		expectOp(":")
+		if peek().type ~= "NEWLINE" then fail("expected an indented list of cases") end
+		advance()
+		advance() -- INDENT
+		local cases = {}
+		while peek().type == "NAME" and peek().value == "case" do
+			advance()
+			local pat = parsePatternTop()
+			if isOp(",") then
+				local items, star = { pat }, nil
+				while acceptOp(",") do
+					if isOp(":") or isKw("if") then break end
+					items[#items + 1] = parsePatternTop()
+				end
+				pat = { t = "PSeq", items = items }
+			end
+			local guard
+			if acceptKw("if") then guard = parseExpr() end
+			cases[#cases + 1] = { pat = pat, guard = guard, body = parseBlock() }
+		end
+		if #cases == 0 then fail("'match' needs at least one 'case'") end
+		if peek().type == "DEDENT" then advance() end
+		return { t = "Match", subject = subject, cases = cases, line = line }
 	end
 
 	local function parseClass()
@@ -1110,12 +2358,40 @@ local function parseProgram(tokenList)
 	parseStatementInto = function(list)
 		local tok = peek()
 		if tok.type == "INDENT" then fail("unexpected indent", tok) end
+		if tok.type == "OP" and tok.value == "@" then
+			needAdv("decorators", tok)
+			local decos = {}
+			while isOp("@") do
+				advance()
+				decos[#decos + 1] = parseExpr()
+				if peek().type == "NEWLINE" then advance() end
+			end
+			local inner = {}
+			parseStatementInto(inner)
+			local target = inner[1]
+			if not target or (target.t ~= "Def" and target.t ~= "Class") then
+				fail("a decorator must be followed by a function or class", tok)
+			end
+			list[#list + 1] = { t = "Decorated", decos = decos, stmt = target, line = tok.line }
+			return
+		end
+		if tok.type == "KW" and tok.value == "async" then
+			needAdv("async", tok)
+			advance()
+			if not isKw("def") then fail("'async' must come right before 'fn'", tok) end
+			list[#list + 1] = parseDef(true)
+			return
+		end
+		if adv and tok.type == "NAME" and tok.value == "match" and matchAhead() then
+			list[#list + 1] = parseMatch()
+			return
+		end
 		if tok.type == "KW" then
 			local k = tok.value
 			if k == "if" then list[#list + 1] = parseIf() return end
 			if k == "while" then list[#list + 1] = parseWhile() return end
 			if k == "for" then list[#list + 1] = parseFor() return end
-			if k == "def" then list[#list + 1] = parseDef() return end
+			if k == "def" then list[#list + 1] = parseDef(false) return end
 			if k == "class" then list[#list + 1] = parseClass() return end
 			if k == "try" then list[#list + 1] = parseTry() return end
 			if k == "elif" or k == "else" or k == "except" or k == "finally" then
@@ -1163,6 +2439,8 @@ local function typeName(v)
 		if mt == ClassMT then return "type" end
 		if mt == InstMT then return v.cls.name end
 		if mt == RangeMT then return "range" end
+		if mt == ADV.IterMT then return "generator" end
+		if mt == ADV.TaskMT then return "task" end
 		return "table"
 	end
 	local ok, name = pcall(function() return (typeof or type)(v) end)
@@ -1173,7 +2451,7 @@ local function fmtNumber(n)
 	if n ~= n then return "nan" end
 	if n == huge then return "inf" end
 	if n == -huge then return "-inf" end
-	if n == floor(n) and mabs(n) < 1e15 then return string.format("%d", n) end
+	if n == floor(n) and mabs(n) < 9007199254740992 then return string.format("%d", n) end
 	return (string.format("%.14g", n))
 end
 
@@ -1302,6 +2580,10 @@ local function truthy(v)
 		if mt == ListMT then return #v > 0 end
 		if mt == DictMT then return #v.keys > 0 end
 		if mt == RangeMT then return rangeLen(v) > 0 end
+		if mt == InstMT then
+			local m = classLookup(v.cls, "__bool__")
+			if m ~= nil then return truthy(callValue(setmetatable({ self = v, fn = m }, BoundMT), {}, nil)) end
+		end
 	end
 	return true
 end
@@ -1385,6 +2667,8 @@ local function makeIter(v)
 				if i <= #snapshot then return true, snapshot[i] end
 				return false
 			end
+		elseif mt == ADV.IterMT then
+			return function() return v.nextFn() end
 		elseif mt == RangeMT then
 			local cur, n = v.start, rangeLen(v)
 			local k = 0
@@ -2394,6 +3678,17 @@ local function callFunction(fn, args, kw)
 		scope.fnCls = fn.cls
 		if normal[1] then scope.selfv = vars[normal[1].name] end
 	end
+	if fn.isGen then
+		depth = depth - 1
+		return ADV.makeGen(fn, scope)
+	elseif fn.isAsync then
+		depth = depth - 1
+		return ADV.spawnTask(function()
+			local sig, val = execBlock(fn.body, scope)
+			if sig == "return" then return val end
+			return NONE
+		end)
+	end
 	local result = NONE
 	if fn.isLambda then
 		result = eval(fn.body, scope)
@@ -2484,7 +3779,12 @@ getattr = function(obj, name)
 				end
 				return cv
 			end
+			local ga = classLookup(obj.cls, "__getattr__")
+			if ga ~= nil then return callValue(bindMethod(obj, ga), { name }, nil) end
 			throw("AttributeError", "'" .. obj.cls.name .. "' object has no attribute '" .. name .. "'")
+		elseif mt == ADV.IterMT or mt == ADV.TaskMT then
+			local found, m = ADV.objMethod(obj, name)
+			if found then return m end
 		elseif mt == ClassMT then
 			if name == "__name__" then return obj.name end
 			local cv = classLookup(obj, name)
@@ -2551,7 +3851,8 @@ end
 --  OPERATORS
 -- =====================================================================
 local DUNDER = { ["+"] = "__add__", ["-"] = "__sub__", ["*"] = "__mul__", ["/"] = "__truediv__",
-	["//"] = "__floordiv__", ["%"] = "__mod__", ["**"] = "__pow__" }
+	["//"] = "__floordiv__", ["%"] = "__mod__", ["**"] = "__pow__", ["&"] = "__and__", ["|"] = "__or__",
+	["^"] = "__xor__", ["<<"] = "__lshift__", [">>"] = "__rshift__" }
 
 local function binop(op, a, b)
 	local ta, tb = type(a), type(b)
@@ -2572,6 +3873,7 @@ local function binop(op, a, b)
 			return a - floor(a / b) * b
 		end
 		if op == "**" then return a ^ b end
+		if ADV.BITOPS[op] then return ADV.bitop(op, a, b) end
 	end
 	if op == "+" then
 		if ta == "string" and tb == "string" then return a .. b end
@@ -2616,6 +3918,11 @@ end
 local function compareOp(op, a, b)
 	if op == "==" then return eq(a, b) end
 	if op == "!=" then return not eq(a, b) end
+	if type(a) == "table" and getmetatable(a) == InstMT and (op == "<=" or op == ">" or op == ">=") then
+		local dn = op == "<=" and "__le__" or (op == ">" and "__gt__" or "__ge__")
+		local m = classLookup(a.cls, dn)
+		if m ~= nil then return truthy(callValue(bindMethod(a, m), { b }, nil)) end
+	end
 	if op == "<" then return lessThan(a, b) end
 	if op == ">" then return lessThan(b, a) end
 	if op == "<=" then return not lessThan(b, a) end
@@ -2884,9 +4191,28 @@ assignTarget = function(target, value, scope)
 		local obj = eval(target.obj, scope)
 		if target.idx.t == "Slice" then throw("TypeError", "slice assignment is not supported") end
 		setIndex(obj, eval(target.idx, scope), value)
+	elseif tp == "Starred" then
+		throw("SyntaxError", "starred assignment target must be in a list or tuple")
 	else -- Tuple / List
 		local arr = toArray(value)
 		local n = #target.items
+		local starAt
+		for i = 1, n do
+			if target.items[i].t == "Starred" then starAt = i end
+		end
+		if starAt then
+			local need = n - 1
+			if #arr < need then
+				throw("ValueError", "not enough values to unpack (expected at least " .. need .. ", got " .. #arr .. ")")
+			end
+			local copy = { unpack(arr) }
+			for i = 1, starAt - 1 do assignTarget(target.items[i], copy[i], scope) end
+			local rest = newList()
+			for i = starAt, #copy - (n - starAt) do rest[#rest + 1] = copy[i] end
+			assignTarget(target.items[starAt].e, rest, scope)
+			for i = starAt + 1, n do assignTarget(target.items[i], copy[#copy - (n - i)], scope) end
+			return
+		end
 		if #arr ~= n then
 			if #arr > n then
 				throw("ValueError", "too many values to unpack (expected " .. n .. ")")
@@ -2917,7 +4243,10 @@ execBlock = function(stmts, scope)
 		local node = stmts[i]
 		steps = steps + 1
 		if stopRequested then stopNow() end
-		if steps % 3000 == 0 and HOST and HOST.yield then HOST.yield() end
+		if steps % 3000 == 0 and HOST and HOST.yield and ADV.inGen == 0 then
+			ADV.checkCancel()
+			HOST.yield()
+		end
 		currentLine = node.line or currentLine
 		local sig, val = EXEC[node.t](node, scope)
 		if sig then return sig, val end
@@ -2958,6 +4287,10 @@ end
 EXEC.AugAssign = function(node, scope)
 	local target = node.target
 	local cur = eval(target, scope)
+	if node.op == "??" then
+		if cur == NONE or cur == nil then assignTarget(target, eval(node.value, scope), scope) end
+		return
+	end
 	local rhs = eval(node.value, scope)
 	currentLine = node.line
 	local result
@@ -3008,7 +4341,9 @@ end
 EXEC.Def = function(node, scope)
 	local closure = scope
 	while closure.isClassBody do closure = closure.parent end
-	assignName(scope, node.name, makeFunction(node.name, node.params, node.body, closure, scope, false, node.ret))
+	local fn = makeFunction(node.name, node.params, node.body, closure, scope, false, node.ret)
+	fn.isGen, fn.isAsync = node.isGen, node.isAsync
+	assignName(scope, node.name, fn)
 end
 
 EXEC.Class = function(node, scope)
@@ -3184,6 +4519,320 @@ EXEC.Try = function(node, scope)
 	end
 	if pending then error(pending, 0) end
 	return retSig, retVal
+end
+-- =====================================================================
+--  ADVANCED STAGE: operators, generators, async tasks, pattern matching,
+--  decorators.  (kept in the ADV table so the main chunk stays small)
+-- =====================================================================
+ADV.BITOPS = { ["&"] = true, ["|"] = true, ["^"] = true, ["<<"] = true, [">>"] = true }
+
+function ADV.bitop(op, a, b)
+	if a ~= floor(a) or b ~= floor(b) then
+		throw("TypeError", "bitwise operators need whole numbers")
+	end
+	if op == "<<" then
+		if b < 0 then throw("ValueError", "negative shift count") end
+		return a * 2 ^ b
+	elseif op == ">>" then
+		if b < 0 then throw("ValueError", "negative shift count") end
+		return floor(a / 2 ^ b)
+	end
+	if a < 0 or b < 0 then throw("ValueError", "& | ^ only work on non-negative whole numbers") end
+	local result, bit = 0, 1
+	while a > 0 or b > 0 do
+		local x, y = a % 2, b % 2
+		local r
+		if op == "&" then
+			r = (x == 1 and y == 1) and 1 or 0
+		elseif op == "|" then
+			r = (x == 1 or y == 1) and 1 or 0
+		else
+			r = (x ~= y) and 1 or 0
+		end
+		result = result + r * bit
+		bit = bit * 2
+		a = floor(a / 2)
+		b = floor(b / 2)
+	end
+	return result
+end
+
+local function advCancelError()
+	local inst = setmetatable({ cls = ExcClasses.KeyboardInterrupt, attrs = { args = newList({ "Stopped" }) } }, InstMT)
+	return setmetatable({ exc = inst, line = 0, stop = true }, ErrMT)
+end
+
+-- background tasks started before the last Stop are cancelled at their next check
+function ADV.checkCancel()
+	local ep = ADV.threadEpoch[coroutine.running()]
+	if ep ~= nil and ep ~= ADV.epoch then error(advCancelError(), 0) end
+end
+
+-- ---------------------------------------------------------------- generators
+local function resumeGen(g, sendv)
+	if g.done then return false end
+	if g.running then throw("ValueError", "generator already executing") end
+	g.running = true
+	ADV.inGen = ADV.inGen + 1
+	local savedDepth = depth
+	local ok, val = coroutine.resume(g.co, sendv)
+	ADV.inGen = ADV.inGen - 1
+	g.running = false
+	depth = savedDepth
+	if not ok then
+		g.done = true
+		error(val, 0)
+	end
+	if coroutine.status(g.co) == "dead" then
+		g.done = true
+		g.result = val
+		return false
+	end
+	return true, val
+end
+
+function ADV.makeGen(fn, scope)
+	local g = setmetatable({ done = false, running = false, name = fn.name }, ADV.IterMT)
+	g.co = coroutine.create(function()
+		local sig, val = execBlock(fn.body, scope)
+		if sig == "return" then return val end
+		return NONE
+	end)
+	g.nextFn = function() return resumeGen(g, nil) end
+	return g
+end
+
+function ADV.objMethod(obj, name)
+	if getmetatable(obj) == ADV.IterMT then
+		if name == "send" then
+			return true, builtin("send", function(args)
+				local ok, val = resumeGen(obj, args[1])
+				if not ok then throw("StopIteration", "generator finished") end
+				return val
+			end)
+		elseif name == "close" then
+			return true, builtin("close", function()
+				obj.done = true
+				return NONE
+			end)
+		end
+	else
+		if name == "done" then return true, obj.done end
+		if name == "result" then
+			if obj.result == nil then return true, NONE end
+			return true, obj.result
+		end
+	end
+	return false
+end
+
+EVAL.Yield = function(node, scope)
+	if node.from then
+		local nextItem = makeIter(eval(node.e, scope))
+		while true do
+			local ok, item = nextItem()
+			if not ok then break end
+			coroutine.yield(item)
+		end
+		return NONE
+	end
+	local v = NONE
+	if node.e then v = eval(node.e, scope) end
+	local sent = coroutine.yield(v)
+	if sent == nil then return NONE end
+	return sent
+end
+
+-- ---------------------------------------------------------------- async tasks
+function ADV.spawnTask(bodyFn)
+	local t = setmetatable({ done = false }, ADV.TaskMT)
+	local epoch = ADV.epoch
+	local function runner()
+		ADV.threadEpoch[coroutine.running()] = epoch
+		local ok, res = pcall(bodyFn)
+		ADV.threadEpoch[coroutine.running()] = nil
+		if ok then
+			t.result = res
+		else
+			t.err = res
+			if not (type(res) == "table" and res.stop) and HOST and HOST.spawn and HOST.wait then
+				-- give the caller a moment to await it before calling the error "unhandled"
+				HOST.spawn(function()
+					HOST.wait()
+					if not t.awaiting and HOST.error then HOST.error("task error: " .. formatError(res)) end
+				end)
+			end
+		end
+		t.done = true
+	end
+	if HOST and HOST.spawn then
+		HOST.spawn(runner)
+	else
+		runner()
+	end
+	return t
+end
+
+function ADV.await(v)
+	if type(v) == "table" and getmetatable(v) == ADV.TaskMT then
+		if ADV.inGen > 0 then throw("RuntimeError", "await cannot be used inside a generator") end
+		v.awaiting = true
+		while not v.done do
+			ADV.checkCancel()
+			if stopRequested then stopNow() end
+			if HOST and HOST.wait then HOST.wait() else break end
+		end
+		if v.err ~= nil then error(v.err, 0) end
+		if v.result == nil then return NONE end
+		return v.result
+	end
+	return v
+end
+
+EVAL.Await = function(node, scope)
+	return ADV.await(eval(node.e, scope))
+end
+
+-- ---------------------------------------------------------------- small operators
+EVAL.Coalesce = function(node, scope)
+	local a = eval(node.l, scope)
+	if a == NONE or a == nil then return eval(node.r, scope) end
+	return a
+end
+
+EVAL.Invert = function(node, scope)
+	local v = eval(node.e, scope)
+	if type(v) == "number" and v == floor(v) then return -v - 1 end
+	if type(v) == "table" and getmetatable(v) == InstMT then
+		local m = classLookup(v.cls, "__invert__")
+		if m ~= nil then return callValue(bindMethod(v, m), {}, nil) end
+	end
+	throw("TypeError", "bad operand type for unary ~: '" .. typeName(v) .. "'")
+end
+
+EVAL.Starred = function()
+	throw("SyntaxError", "can't use a starred expression here")
+end
+
+-- ---------------------------------------------------------------- decorators
+EXEC.Decorated = function(node, scope)
+	EXEC[node.stmt.t](node.stmt, scope)
+	local name = node.stmt.name
+	local value = lookup(scope, name)
+	for i = #node.decos, 1, -1 do
+		value = callValue(eval(node.decos[i], scope), { value }, nil)
+	end
+	assignName(scope, name, value)
+end
+
+-- ---------------------------------------------------------------- pattern matching
+local function classMatches(v, cls)
+	if type(cls) == "table" then
+		local mt = getmetatable(cls)
+		if mt == ClassMT then
+			return type(v) == "table" and getmetatable(v) == InstMT and isSubclass(v.cls, cls)
+		elseif mt == BuiltinMT and cls.typeName then
+			if cls.typeName == "float" then return type(v) == "number" end
+			return typeName(v) == cls.typeName
+		end
+	end
+	throw("TypeError", "a class pattern needs a class or a type like int / str")
+end
+
+local matchPat
+matchPat = function(p, v, scope)
+	local t = p.t
+	if t == "PWild" then
+		return true
+	elseif t == "PCap" then
+		assignName(scope, p.name, v)
+		return true
+	elseif t == "PVal" then
+		return eq(eval(p.e, scope), v)
+	elseif t == "PAs" then
+		if matchPat(p.pat, v, scope) then
+			assignName(scope, p.name, v)
+			return true
+		end
+		return false
+	elseif t == "POr" then
+		for _, alt in ipairs(p.alts) do
+			if matchPat(alt, v, scope) then return true end
+		end
+		return false
+	elseif t == "PSeq" then
+		if not isList(v) then return false end
+		local n = #p.items
+		if p.star then
+			if #v < n - 1 then return false end
+			for i = 1, p.star - 1 do
+				if not matchPat(p.items[i], v[i], scope) then return false end
+			end
+			local after = n - p.star
+			for k = 1, after do
+				if not matchPat(p.items[p.star + k], v[#v - after + k], scope) then return false end
+			end
+			local rest = newList()
+			for i = p.star, #v - after do rest[#rest + 1] = v[i] end
+			assignName(scope, p.items[p.star].name, rest)
+			return true
+		end
+		if #v ~= n then return false end
+		for i = 1, n do
+			if not matchPat(p.items[i], v[i], scope) then return false end
+		end
+		return true
+	elseif t == "PMap" then
+		if not isDict(v) then return false end
+		local used = {}
+		for i, keyNode in ipairs(p.keys) do
+			local k = eval(keyNode, scope)
+			local val = v.vals[k]
+			if val == nil then return false end
+			used[k] = true
+			if not matchPat(p.pats[i], val, scope) then return false end
+		end
+		if p.rest then
+			local d = newDict()
+			for _, k in ipairs(v.keys) do
+				if not used[k] then dictSet(d, k, v.vals[k]) end
+			end
+			assignName(scope, p.rest, d)
+		end
+		return true
+	elseif t == "PCls" then
+		local cls = eval(p.cls, scope)
+		if not classMatches(v, cls) then return false end
+		if #p.args > 0 then
+			if getmetatable(cls) == ClassMT then
+				local ma = classLookup(cls, "__match_args__")
+				for i, sub in ipairs(p.args) do
+					local fieldName = ma and ma[i]
+					if fieldName == nil then return false end
+					local ok, av = pcall(getattr, v, fieldName)
+					if not ok or not matchPat(sub, av, scope) then return false end
+				end
+			else
+				if #p.args ~= 1 then return false end
+				if not matchPat(p.args[1], v, scope) then return false end
+			end
+		end
+		for _, kname in ipairs(p.kwOrder) do
+			local ok, av = pcall(getattr, v, kname)
+			if not ok or not matchPat(p.kws[kname], av, scope) then return false end
+		end
+		return true
+	end
+	return false
+end
+
+EXEC.Match = function(node, scope)
+	local v = eval(node.subject, scope)
+	for _, c in ipairs(node.cases) do
+		if matchPat(c.pat, v, scope) and (c.guard == nil or truthy(eval(c.guard, scope))) then
+			return execBlock(c.body, scope)
+		end
+	end
 end
 
 -- =====================================================================
@@ -3600,9 +5249,142 @@ end)
 
 def("sleep", function(args)
 	local s = needNumber(args[1], "sleep() argument")
+	if ADV.inGen > 0 then return NONE end -- generators cannot pause the scheduler
 	if HOST and HOST.sleep then HOST.sleep(s) end
+	ADV.checkCancel()
 	if stopRequested then stopNow() end
 	return NONE
+end)
+BUILTINS.wait = BUILTINS.sleep
+
+-- ---- Advanced stage helpers: iterators, tasks, decorators, code strings ----
+def("iter", function(args)
+	local it = setmetatable({ done = false }, ADV.IterMT)
+	local nextItem = makeIter(args[1])
+	it.nextFn = nextItem
+	return it
+end)
+
+def("next", function(args)
+	local it = args[1]
+	if type(it) == "table" and getmetatable(it) == ADV.IterMT then
+		local ok, val = it.nextFn()
+		if ok then return val end
+	elseif type(it) == "table" and getmetatable(it) == InstMT and classLookup(it.cls, "__next__") ~= nil then
+		return callValue(bindMethod(it, classLookup(it.cls, "__next__")), {}, nil)
+	else
+		throw("TypeError", "'" .. typeName(it) .. "' object is not an iterator (use iter(x) first)")
+	end
+	if args[2] ~= nil then return args[2] end
+	throw("StopIteration", "iterator finished")
+end)
+
+def("spawn", function(args, kw)
+	local fn = args[1]
+	local rest = {}
+	for i = 2, #args do rest[#rest + 1] = args[i] end
+	return ADV.spawnTask(function() return callValue(fn, rest, kw) end)
+end)
+
+def("memo", function(args)
+	local fn = args[1]
+	local cache = {}
+	local name = (type(fn) == "table" and fn.name) or "memo"
+	return builtin(name, function(a, kw)
+		local keyParts = {}
+		for i = 1, #a do keyParts[i] = repr(a[i]) end
+		if kw then
+			local names = {}
+			for k in pairs(kw) do names[#names + 1] = k end
+			table.sort(names)
+			for _, k in ipairs(names) do keyParts[#keyParts + 1] = k .. "=" .. repr(kw[k]) end
+		end
+		local key = table.concat(keyParts, "\0")
+		local hit = cache[key]
+		if hit ~= nil then return hit end
+		local res = callValue(fn, a, kw)
+		cache[key] = res
+		return res
+	end)
+end)
+
+def("once", function(args)
+	local fn = args[1]
+	local done, result = false, NONE
+	return builtin("once", function(a, kw)
+		if not done then
+			done = true
+			result = callValue(fn, a, kw)
+		end
+		return result
+	end)
+end)
+
+local function runCodeString(code, asExec)
+	if type(code) ~= "string" then
+		throw("TypeError", (asExec and "exec" or "eval") .. "() needs a string")
+	end
+	local ok, program = pcall(function() return parseProgram(basicToTokens(code, true), true) end)
+	if not ok then
+		if type(program) == "table" and getmetatable(program) == ErrMT then error(program, 0) end
+		throw("SyntaxError", cleanErr(program))
+	end
+	if asExec then
+		execBlock(program, rootScope)
+		return NONE
+	end
+	if #program ~= 1 or program[1].t ~= "ExprStmt" then
+		throw("SyntaxError", "eval() takes a single expression (use exec() for statements)")
+	end
+	return eval(program[1].e, rootScope)
+end
+def("eval", function(args) return runCodeString(args[1], false) end)
+def("exec", function(args) return runCodeString(args[1], true) end)
+
+def("vars", function(args)
+	local obj = args[1]
+	local d = newDict()
+	local src
+	if type(obj) == "table" and (getmetatable(obj) == InstMT or getmetatable(obj) == ClassMT) then src = obj.attrs end
+	if not src then throw("TypeError", "vars() argument must be an object with attributes") end
+	local names = {}
+	for k in pairs(src) do names[#names + 1] = k end
+	table.sort(names)
+	for _, k in ipairs(names) do dictSet(d, k, src[k]) end
+	return d
+end)
+
+def("dir", function(args)
+	local obj = args[1]
+	local names, seen = {}, {}
+	local function add(tbl)
+		for k in pairs(tbl) do
+			if not seen[k] then
+				seen[k] = true
+				names[#names + 1] = k
+			end
+		end
+	end
+	if type(obj) == "table" and getmetatable(obj) == InstMT then
+		add(obj.attrs)
+		local function walk(c)
+			add(c.attrs)
+			for _, b in ipairs(c.bases) do walk(b) end
+		end
+		walk(obj.cls)
+	elseif type(obj) == "table" and getmetatable(obj) == ClassMT then
+		local function walk(c)
+			add(c.attrs)
+			for _, b in ipairs(c.bases) do walk(b) end
+		end
+		walk(obj)
+	else
+		throw("TypeError", "dir() argument must be an object or a class")
+	end
+	table.sort(names)
+	local out = newList()
+	for _, k in ipairs(names) do out[#out + 1] = k end
+	return out
 end)
 
 def("exit", function()
@@ -3794,6 +5576,8 @@ local function defaultHost()
 	host.error = function(text) report(text, RED) end
 	host.yield = function() task.wait() end
 	host.sleep = function(seconds) task.wait(seconds) end
+	host.wait = function() task.wait() end
+	host.spawn = function(fn) task.spawn(fn) end
 	host.getGlobal = function(name)
 		local g = linuxHooks and linuxHooks.globals
 		if g and g[name] ~= nil then return g[name] end
@@ -3813,7 +5597,10 @@ local running = false
 function aether.isRunning() return running end
 
 function aether.stop()
-	if running then stopRequested = true end
+	if running then
+		stopRequested = true
+		ADV.epoch = ADV.epoch + 1
+	end
 end
 
 -- lets the tests (or another package) swap the host
@@ -3825,9 +5612,16 @@ function aether.run(source)
 	running = true
 	HOST = HOST or defaultHost()
 	steps, depth, stopRequested, currentExc, printBuffer, currentLine = 0, 0, false, nil, "", 0
+	ADV.inGen = 0
 	local ok, err = pcall(function()
-		local tokens = tokenize(source, 1)
-		local program = parseProgram(tokens)
+		local dialect, seed, body = readHeader(source)
+		local tokens
+		if dialect == "basic" or dialect == "advanced" or dialect == "obf" then
+			tokens = basicToTokens(body, dialect == "advanced" or dialect == "obf")
+		else
+			tokens = tokenize(source, 1)
+		end
+		local program = parseProgram(tokens, dialect == "advanced" or dialect == "obf")
 		rootScope = { vars = {} }
 		execBlock(program, rootScope)
 	end)
@@ -3840,9 +5634,32 @@ function aether.run(source)
 	return false, formatError(err)
 end
 
+-- converts source (Basic or Python-style) into the Advanced glyph form
+function aether.encode(source, seed)
+	local ok, res = pcall(function()
+		local dialect, _, body = readHeader(source)
+		local tokens
+		if dialect == "obf" then error("this code is already converted (Obf)", 0) end
+		if dialect == "basic" or dialect == "advanced" then tokens = basicToTokens(body, dialect == "advanced") else tokens = tokenize(source, 1) end
+		if not seed then seed = math.random(1, 99999) end
+		return advEncode(tokens, seed)
+	end)
+	if ok then return true, res end
+	return false, formatError(res)
+end
+
 -- used by the tests: parse only
 function aether.check(source)
-	local ok, err = pcall(function() parseProgram(tokenize(source, 1)) end)
+	local ok, err = pcall(function()
+		local dialect, seed, body = readHeader(source)
+		if dialect == "basic" then
+			parseProgram(basicToTokens(body), false)
+		elseif dialect == "advanced" or dialect == "obf" then
+			parseProgram(basicToTokens(body, true), true)
+		else
+			parseProgram(tokenize(source, 1), false)
+		end
+	end)
 	if ok then return true end
 	return false, formatError(err)
 end
