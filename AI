@@ -1,0 +1,94 @@
+-- Aetherfinix AI assistant (Google Gemini). Loaded by the panel with "ok ai" or "ai key <key>".
+-- Never put an API key in this file. Each user saves their own with: ai key <key>
+return function(api)
+	local commands, addLine = api.commands, api.addLine
+	local HttpService = game:GetService("HttpService")
+	local KEY_FILE = "aetherfinix_ai_key.txt"
+	local MODEL = "gemini-3.5-flash-lite"
+	local key, busy = nil, false
+	pcall(function()
+		if isfile(KEY_FILE) then key = readfile(KEY_FILE) end
+	end)
+	if key == "" then key = nil end
+
+	local GUIDE = table.concat({
+		"You are the built-in assistant of the Aetherfinix panel, a Roblox script panel with a text terminal.",
+		"Help the user learn the panel. Answer in the user's language, in plain text without markdown, in at most 6 short lines.",
+		"Only state panel features that are written below. If you do not know, say so and suggest typing help.",
+		"Commands are typed in the box at the bottom. Typing part of a command and pressing Enter fills it in; Enter again runs it.",
+		"help lists commands. clear empties the console. updatelog shows changes.",
+		"The ~ button in the title bar opens settings: theme, background picture, outline colour, opacity, theme effects, UI size, reset, auto load on rejoin, hide hotkey (default RightShift), and osu! options.",
+		"osu! is a 4 lane rhythm game with a song list (search, filter, sort) and difficulties Easy, Normal, Hard, Insane and Bot.",
+		"osu! settings: keybinds, background ID, note colour, background dim, seizure mode (less flashing), reminder joke, mirror mode, audio offset, no fail.",
+	}, "\n")
+
+	local function say(text, color)
+		addLine(text, color or Color3.fromRGB(140, 220, 255))
+	end
+
+	local function ask(question)
+		local send = (syn and syn.request) or (http and http.request) or http_request or request
+		if not send then return nil, "your executor has no request function." end
+		local ok, res = pcall(send, {
+			Url = "https://generativelanguage.googleapis.com/v1beta/models/" .. MODEL .. ":generateContent",
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json", ["x-goog-api-key"] = key },
+			Body = HttpService:JSONEncode({
+				system_instruction = { parts = { { text = GUIDE .. "\n" .. table.concat(commands["help"]({}), "\n") } } },
+				contents = { { role = "user", parts = { { text = question } } } },
+				generationConfig = { maxOutputTokens = 1024 },
+			}),
+		})
+		if not ok or type(res) ~= "table" then return nil, "could not reach the AI. Check your internet." end
+		local status = res.StatusCode or res.status_code
+		if status == 429 then return nil, "usage limit reached. Wait a minute; the daily limit resets at midnight Pacific time." end
+		local okData, data = pcall(function() return HttpService:JSONDecode(res.Body or res.body) end)
+		if status ~= 200 then
+			local why = okData and data and data.error and data.error.message
+			return nil, "error " .. tostring(status) .. ": " .. tostring(why or "request failed") .. " (check your key with ai key <key>)"
+		end
+		local out = {}
+		local first = okData and data and data.candidates and data.candidates[1]
+		for _, part in ipairs((first and first.content and first.content.parts) or {}) do
+			if part.text and not part.thought then out[#out + 1] = part.text end
+		end
+		if #out == 0 then return nil, "the AI sent no answer. Try asking another way." end
+		return table.concat(out)
+	end
+
+	commands["ai"] = function(args)
+		local first = (args[1] or ""):lower()
+		if first == "key" then
+			local new = (args[2] or ""):gsub("%s", "")
+			if new == "" then return "Use: ai key <your Gemini API key>" end
+			key = new
+			local saved = pcall(function() writefile(KEY_FILE, key) end)
+			return saved and "AI key saved on this device." or "AI key set for this session only."
+		end
+		if first == "forget" and #args == 1 then
+			key = nil
+			pcall(function() delfile(KEY_FILE) end)
+			return "AI key removed."
+		end
+		local question = table.concat(args, " ")
+		if question:gsub("%s", "") == "" then
+			return { "Use: ai <question>   (example: ai how do i change osu keys)", "ai key <key> saves your own key from aistudio.google.com/apikey", "ai forget removes it. Questions are sent to Google." }
+		end
+		if not key then return "No AI key yet. Get one at aistudio.google.com/apikey, then type: ai key <key>" end
+		if busy then return "Still answering your last question..." end
+		busy = true
+		task.spawn(function()
+			task.wait()
+			local ok, answer, problem = pcall(ask, question:sub(1, 500))
+			busy = false
+			if not ok then
+				say("AI: something went wrong.", Color3.fromRGB(255, 120, 120))
+			elseif not answer then
+				say("AI: " .. tostring(problem), Color3.fromRGB(255, 120, 120))
+			else
+				for line in answer:gsub("%*%*", ""):gmatch("[^\n]+") do say(line) end
+			end
+		end)
+		return "Thinking..."
+	end
+end
