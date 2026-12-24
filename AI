@@ -1,5 +1,5 @@
--- Aetherfinix AI assistant (Google Gemini). Loaded by the panel with "ok ai" or "ai key <key>".
--- Never put an API key in this file. Each user saves their own with: ai key <key>
+-- Aetherfinix AI assistant (Google Gemini). Loaded by the panel with "ok mira" or "mira key <key>".
+-- Never put an API key in this file. Each user saves their own with: mira key <key>
 return function(api)
 	local commands, addLine = api.commands, api.addLine
 	local HttpService = game:GetService("HttpService")
@@ -12,18 +12,26 @@ return function(api)
 	if key == "" then key = nil end
 
 	local GUIDE = table.concat({
-		"You are the built-in assistant of the Aetherfinix panel, a Roblox script panel with a text terminal.",
+		"Your name is Mira. You are the built-in AI assistant of the Aetherfinix panel, a Roblox script panel with a text terminal.",
+		"Speak in a warm, cheerful, cute way. Use a few cute touches like :> :3 ^^ >w< and ~ but never inside a command the user has to type.",
 		"Help the user learn the panel. Answer in the user's language, in plain text without markdown, in at most 6 short lines.",
 		"Only state panel features that are written below. If you do not know, say so and suggest typing help.",
 		"Commands are typed in the box at the bottom. Typing part of a command and pressing Enter fills it in; Enter again runs it.",
+		"The user talks to you with: mira <question>.",
 		"help lists commands. clear empties the console. updatelog shows changes.",
 		"The ~ button in the title bar opens settings: theme, background picture, outline colour, opacity, theme effects, UI size, reset, auto load on rejoin, hide hotkey (default RightShift), and osu! options.",
 		"osu! is a 4 lane rhythm game with a song list (search, filter, sort) and difficulties Easy, Normal, Hard, Insane and Bot.",
 		"osu! settings: keybinds, background ID, note colour, background dim, seizure mode (less flashing), reminder joke, mirror mode, audio offset, no fail.",
 	}, "\n")
 
-	local function say(text, color)
-		addLine(text, color or Color3.fromRGB(140, 220, 255))
+	-- Mira's dialogue: light pink with a white outline
+	local function say(text)
+		local line = addLine("Mira: " .. text, Color3.fromRGB(255, 182, 213))
+		if line then
+			line.TextColor3 = Color3.fromRGB(255, 182, 213)
+			line.TextStrokeColor3 = Color3.fromRGB(255, 255, 255)
+			line.TextStrokeTransparency = 0.35
+		end
 	end
 
 	local function ask(question)
@@ -45,7 +53,7 @@ return function(api)
 		local okData, data = pcall(function() return HttpService:JSONDecode(res.Body or res.body) end)
 		if status ~= 200 then
 			local why = okData and data and data.error and data.error.message
-			return nil, "error " .. tostring(status) .. ": " .. tostring(why or "request failed") .. " (check your key with ai key <key>)"
+			return nil, "error " .. tostring(status) .. ": " .. tostring(why or "request failed") .. " (check your key with mira key <key>)"
 		end
 		local out = {}
 		local first = okData and data and data.candidates and data.candidates[1]
@@ -56,11 +64,11 @@ return function(api)
 		return table.concat(out)
 	end
 
-	commands["ai"] = function(args)
+	commands["mira"] = function(args)
 		local first = (args[1] or ""):lower()
 		if first == "key" then
 			local new = (args[2] or ""):gsub("%s", "")
-			if new == "" then return "Use: ai key <your Gemini API key>" end
+			if new == "" then return "Use: mira key <your Gemini API key>" end
 			key = new
 			local saved = pcall(function() writefile(KEY_FILE, key) end)
 			return saved and "AI key saved on this device." or "AI key set for this session only."
@@ -72,9 +80,9 @@ return function(api)
 		end
 		local question = table.concat(args, " ")
 		if question:gsub("%s", "") == "" then
-			return { "Use: ai <question>   (example: ai how do i change osu keys)", "ai key <key> saves your own key from aistudio.google.com/apikey", "ai forget removes it. Questions are sent to Google." }
+			return { "Use: mira <question>   (example: mira how do i change osu keys)", "mira key <key> saves your own key from aistudio.google.com/apikey", "mira forget removes it. Questions are sent to Google." }
 		end
-		if not key then return "No AI key yet. Get one at aistudio.google.com/apikey, then type: ai key <key>" end
+		if not key then return "No AI key yet. Get one at aistudio.google.com/apikey, then type: mira key <key>" end
 		if busy then return "Still answering your last question..." end
 		busy = true
 		task.spawn(function()
@@ -82,13 +90,14 @@ return function(api)
 			local ok, answer, problem = pcall(ask, question:sub(1, 500))
 			busy = false
 			if not ok then
-				say("AI: something went wrong.", Color3.fromRGB(255, 120, 120))
+				say("Ehh, something went wrong >w< sorry~")
 			elseif not answer then
-				say("AI: " .. tostring(problem), Color3.fromRGB(255, 120, 120))
+				say("Aww, sorry~ " .. tostring(problem))
 			else
 				for line in answer:gsub("%*%*", ""):gmatch("[^\n]+") do say(line) end
 			end
 		end)
-		return "Thinking..."
+		return "Mira is thinking~ :>"
 	end
+	say("Hii~ I'm Mira :3 Ask me anything about the panel with: mira <question>")
 end
