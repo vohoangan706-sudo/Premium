@@ -1,0 +1,69 @@
+local RunService = game:GetService("RunService")
+local localPlayer = game:GetService("Players").LocalPlayer
+
+workspace.FallenPartsDestroyHeight = (0/0)
+
+workspace:GetPropertyChangedSignal("FallenPartsDestroyHeight"):Connect(function()
+	local fallenPartsDestroyHeight = workspace.FallenPartsDestroyHeight
+
+	if fallenPartsDestroyHeight == fallenPartsDestroyHeight then
+		workspace.FallenPartsDestroyHeight = (0/0)
+	end
+end)
+
+local part = Instance.new("Part", workspace)
+part.CFrame = CFrame.new(0, -10008, 0)
+part.Anchored = true
+part.Size = Vector3.new(2048, 10, 2048)
+part.Transparency = 0.5
+part.CanCollide = true
+part.Name = game:GetService("HttpService"):GenerateGUID()
+local health = 100
+local connection = nil
+local connection2 = nil
+
+local function fn8(arg)
+	if not arg then
+		return
+	end
+	local humanoid = arg:FindFirstChildOfClass("Humanoid") or arg:WaitForChild("Humanoid", 3)
+	local humanoidRootPart = arg:FindFirstChild("HumanoidRootPart") or arg:WaitForChild("HumanoidRootPart", 3)
+	if not humanoid or not humanoidRootPart then
+		return
+	end
+	health = humanoid.Health
+
+	if connection then
+		connection:Disconnect()
+		connection = nil
+	end
+
+	if connection2 then
+		connection2:Disconnect()
+		connection2 = nil
+	end
+
+	connection2 = RunService.RenderStepped:Connect(function()
+		local humanoidRootPart2 = arg:FindFirstChild("HumanoidRootPart")
+
+		if humanoidRootPart2 then
+			health = humanoid.Health
+			part.CFrame = CFrame.new(humanoidRootPart2.Position.X, -10008, humanoidRootPart2.Position.Z)
+		end
+	end)
+
+	connection = humanoid.HealthChanged:Connect(function(health2)
+		local humanoidRootPart2 = arg:FindFirstChild("HumanoidRootPart")
+
+		if health2 <= 0 and humanoidRootPart2 and humanoidRootPart2.CFrame.Y <= 0 then
+			humanoid.Health = health
+		end
+	end)
+end
+
+fn8(localPlayer.Character)
+
+localPlayer.CharacterAdded:Connect(function(character)
+	task.wait(0.1)
+	fn8(character)
+end)
