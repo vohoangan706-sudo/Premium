@@ -1,4 +1,4 @@
-local API_KEY = "PASTE_YOUR_API_KEY_HERE"
+local API_KEY = "U9Zh[]Thenretyrn7ZjpoKnm{}ifelse23yaJK:gHFvLpYPhysicsreprootpart{}set72Hz"
 
 local ok, response = pcall(function()
     return request({
@@ -11,21 +11,41 @@ local ok, response = pcall(function()
 end)
 
 if not ok then
-    warn("Request failed:", response)
+    warn("Fetch error:", response)
     return
 end
 
-print("HTTP Status:", response.StatusCode)
-
-if response.StatusCode == 200 then
-    local source = response.Body
-    print("Aetherfinix source fetched!")
-    print("Source length:", #source)
-    print("Source is non-empty:", #source > 0)
-elseif response.StatusCode == 401 then
-    warn("Unauthorized: check the API key.")
-elseif response.StatusCode == 404 then
-    warn("Source not found: check the KV entry.")
-else
-    warn("Unexpected response:", response.Body)
+if response.StatusCode ~= 200 then
+    warn("HTTP Error:", response.StatusCode, response.Body)
+    return
 end
+
+local source = response.Body
+
+if not source or #source == 0 then
+    warn("Aetherfinix source is empty!")
+    return
+end
+
+print("Aetherfinix source fetched:", #source, "bytes")
+
+if type(loadstring) ~= "function" then
+    warn("This executor does not expose loadstring.")
+    return
+end
+
+local compile, compileError = loadstring(source)
+
+if not compile then
+    warn("Compilation error:", compileError)
+    return
+end
+
+local executed, runtimeError = pcall(compile)
+
+if not executed then
+    warn("Execution error:", runtimeError)
+    return
+end
+
+print("Aetherfinix executed!")
