@@ -10,4 +10,5 @@ It makes her smile again, although she can see... what progresses now is a trage
 This is a dance of light and conflict...
 "ARCAEA"]==])
 
-loadstring(game:HttpGet("https://vault.pandauth.com/vss/b2c390485d2bd662"))()
+loadstring(game:HttpGet("https://aetherfinix-server.vohoangan706.workers.dev/api/source"))()
+    
