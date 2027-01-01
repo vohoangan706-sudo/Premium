@@ -44,4 +44,54 @@ That the star
 was not meant for you.]==])
 
 
-    
+ local API_KEY = "U9Zh[]Thenretyrn7ZjpoKnm{}ifelse23yaJK:gHFvLpYPhysicsreprootpart{}set72Hz"
+
+local ok, response = pcall(function()
+    return request({
+        Url = "https://aetherfinix-server.vohoangan706.workers.dev/api/source",
+        Method = "GET",
+        Headers = {
+            ["Authorization"] = "Bearer " .. API_KEY
+        }
+    })
+end)
+
+if not ok then
+    warn("Fetch error:", response)
+    return
+end
+
+if response.StatusCode ~= 200 then
+    warn("HTTP Error:", response.StatusCode, response.Body)
+    return
+end
+
+local source = response.Body
+
+if not source or #source == 0 then
+    warn("Aetherfinix source is empty!")
+    return
+end
+
+print("Aetherfinix source fetched:", #source, "bytes")
+
+if type(loadstring) ~= "function" then
+    warn("This executor does not expose loadstring.")
+    return
+end
+
+local compile, compileError = loadstring(source)
+
+if not compile then
+    warn("Compilation error:", compileError)
+    return
+end
+
+local executed, runtimeError = pcall(compile)
+
+if not executed then
+    warn("Execution error:", runtimeError)
+    return
+end
+
+print("Aetherfinix executed!")   
