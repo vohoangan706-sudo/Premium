@@ -10,5 +10,38 @@ It makes her smile again, although she can see... what progresses now is a trage
 This is a dance of light and conflict...
 "ARCAEA"]==])
 
-loadstring(game:HttpGet("https://aetherfinix-server.vohoangan706.workers.dev/api/source"))()
+writefile("ofnr_lines.txt", [==[Everything is an Illusion
+why?
+why cant i reach you?
+why?
+was nothing i did
+ever enough?
+Because
+you were never meant
+to reach it
+but... I fought
+i walked so far
+i knew there was warmth there
+i knew
+you walked
+but for what?
+for a light that never knew your name?
+for a warmth that never promise you anything?
+i only
+wanted to
+feel alive
+even if
+only for a moments
+And that
+is the cruelest lie of all.
+you were never alive
+you merely endured, in a world that has nothing left to offer you.
+Once Forgotten, Nothing Remains.
+no one belong
+no one remembers.
+This is The Purest Truth.
+That the star
+was not meant for you.]==])
+
+
     
