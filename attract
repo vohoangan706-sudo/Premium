@@ -73,7 +73,7 @@ local spectateOn = true   -- camera follows the glued player
 
 -- HRP method: sit behind where the target is heading, not where you last saw them
 local HRP_EXTRA_LEAD = 0.05   -- seconds added on top of ping; raise if you still trail behind them
-local methodConns = {}
+local hrpConns = {}
 
 local function hrpSnap(a, b)
 	if not a.Parent or not b.Parent then return end
@@ -96,8 +96,8 @@ end
 -- detach the physics link only (does not end the session)
 local function release()
 	if rotConn then rotConn:Disconnect() rotConn = nil end
-	for _, c in ipairs(methodConns) do c:Disconnect() end
-	methodConns = {}
+	for _, c in ipairs(hrpConns) do c:Disconnect() end
+	hrpConns = {}
 
 	setRep(attachedMy, nil)
 	setRep(attachedTheir, nil)
@@ -126,7 +126,7 @@ local function attach(a, b, hum)
 	if glueMethod == "HRP" then
 		local function snap() hrpSnap(a, b) end
 		-- re-snap before physics, after physics and before drawing
-		methodConns = {
+		hrpConns = {
 			RunService.Stepped:Connect(snap),
 			RunService.Heartbeat:Connect(snap),
 			RunService.RenderStepped:Connect(snap),
@@ -137,10 +137,6 @@ local function attach(a, b, hum)
 		zero(a)
 		setRep(a, a)
 		setRep(a, b)
-		-- unglue before each frame is drawn; the Heartbeat loop glues again after physics
-		methodConns = {
-			RunService.RenderStepped:Connect(function() setRep(a, nil) end),
-		}
 	end
 end
 
@@ -867,8 +863,8 @@ local function round(obj, r)
 end
 
 local main = Instance.new("Frame")
-main.Size = UDim2.new(0, 270, 0, 362)
-main.Position = UDim2.new(0.5, -135, 0.5, -181)
+main.Size = UDim2.new(0, 270, 0, 398)
+main.Position = UDim2.new(0.5, -135, 0.5, -199)
 main.BackgroundColor3 = BG
 main.BorderSizePixel = 0
 main.Active = true
@@ -1015,6 +1011,46 @@ do
 	paint()
 end
 
+-- "Offset" boxes: where you sit relative to the target. X = right, Y = up, Z = behind.
+-- Applies to both methods, also while glued.
+do
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(0, 60, 0, 30)
+	label.Position = UDim2.new(0, 12, 0, 310)
+	label.BackgroundTransparency = 1
+	label.Font = FONT
+	label.TextSize = 13
+	label.TextColor3 = GOLD
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Text = "Offset XYZ"
+	label.Parent = main
+
+	local values = { GLUE_POS.X, GLUE_POS.Y, GLUE_POS.Z }
+
+	for i = 1, 3 do
+		local box = Instance.new("TextBox")
+		box.Size = UDim2.new(0, 58, 0, 30)
+		box.Position = UDim2.new(0, 76 + (i - 1) * 62, 0, 310)
+		box.BackgroundColor3 = FILL
+		box.BorderSizePixel = 0
+		box.Font = FONT
+		box.TextSize = 13
+		box.TextColor3 = GOLD
+		box.ClearTextOnFocus = false
+		box.Text = tostring(values[i])
+		box.Parent = main
+		round(box, 6)
+		box.FocusLost:Connect(function()
+			local n = tonumber(box.Text)
+			if n then
+				values[i] = n
+				GLUE_POS = Vector3.new(values[1], values[2], values[3])
+			end
+			box.Text = tostring(values[i])
+		end)
+	end
+end
+
 local function paintGlue(on)
 	glueBtn.BackgroundColor3 = on and FILL_ON or FILL
 	glueBtn.TextColor3 = on and BG or GOLD
@@ -1029,7 +1065,7 @@ paintToggle(autoFarmBtn, "Auto farm", autoFarmOn)
 
 local status = Instance.new("TextLabel")
 status.Size = UDim2.new(1, -24, 0, 42)
-status.Position = UDim2.new(0, 12, 0, 314)
+status.Position = UDim2.new(0, 12, 0, 350)
 status.BackgroundTransparency = 1
 status.Font = FONT
 status.TextSize = 12
