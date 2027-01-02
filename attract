@@ -140,9 +140,8 @@ local function attach(a, b, hum)
 	end
 end
 
--- spectate: we drive the camera CFrame ourselves (Scriptable), re-applied every frame after the
--- game's camera script, because changing CameraSubject alone does not move the camera in this game.
-local SPECTATE_DIST = 12
+-- spectate: Project Yielding's way. The camera stays Custom and only looks at the target's Humanoid
+-- (re-applied every frame), with NoHeadLerp set on your own character.
 local specPlayer, specBeat, specRender
 
 local function specApply()
@@ -150,24 +149,15 @@ local function specApply()
 	if not cam then return end
 
 	local tChar = specPlayer and specPlayer.Character
-	local tRoot = tChar and tChar:FindFirstChild("HumanoidRootPart")
-	if not tRoot or not tRoot.Parent then
-		-- target gone: give the camera back to your own character
-		local own = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid")
-		if own then
-			if cam.CameraType ~= Enum.CameraType.Custom then cam.CameraType = Enum.CameraType.Custom end
-			if cam.CameraSubject ~= own then cam.CameraSubject = own end
-		end
-		return
-	end
+	local tHum = tChar and tChar:FindFirstChildOfClass("Humanoid")
+	local myChar = localPlayer.Character
+	-- target gone: give the camera back to your own character
+	local subject = tHum or (myChar and myChar:FindFirstChildOfClass("Humanoid"))
+	if not subject then return end
 
-	local tHum = tChar:FindFirstChildOfClass("Humanoid")
-	if tHum and cam.CameraSubject ~= tHum then cam.CameraSubject = tHum end
-	if cam.CameraType ~= Enum.CameraType.Scriptable then cam.CameraType = Enum.CameraType.Scriptable end
-
-	local focus = tRoot.Position + Vector3.new(0, 2, 0)
-	local pos = focus - tRoot.CFrame.LookVector * SPECTATE_DIST + Vector3.new(0, 5, 0)
-	cam.CFrame = CFrame.lookAt(pos, focus)
+	if tHum and myChar then myChar:SetAttribute("NoHeadLerp", true) end
+	if cam.CameraType ~= Enum.CameraType.Custom then cam.CameraType = Enum.CameraType.Custom end
+	if cam.CameraSubject ~= subject then cam.CameraSubject = subject end
 end
 
 local function unbindSpec()
@@ -198,6 +188,7 @@ local function restoreCamera()
 	local cam = workspace.CurrentCamera
 	local char = localPlayer.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if char then char:SetAttribute("NoHeadLerp", nil) end
 	if cam and hum then
 		pcall(function()
 			cam.CameraSubject = hum
