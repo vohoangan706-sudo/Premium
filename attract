@@ -54,7 +54,8 @@ local function zero(part)
 	pcall(function() part.RotVelocity = Vector3.zero end)
 end
 
-local GLUE_POS = Vector3.new(489.6, 439.5, 468.4)   -- where your own root sits while gluing
+local GLUE_POS = Vector3.new(0, 0, 5)   -- where your own root sits while gluing (original spot)
+local glueMethod = "Glue"   -- "Glue" (PhysicsRepRootPart) or "HRP" (follow behind their HumanoidRootPart)
 
 local function setRep(part, value)
 	if sethiddenproperty and part and part.Parent then
@@ -70,6 +71,21 @@ local lastState
 local onState = function() end
 local spectateOn = true   -- camera follows the glued player
 
+-- HRP method: sit behind where the target is heading, not where you last saw them
+local HRP_EXTRA_LEAD = 0.05   -- seconds added on top of ping; raise if you still trail behind them
+local methodConns = {}
+
+local function hrpSnap(a, b)
+	if not a.Parent or not b.Parent then return end
+	local vel = b.AssemblyLinearVelocity
+	if vel.Magnitude > 150 then vel = vel.Unit * 150 end   -- don't overshoot on flings
+	local ok, ping = pcall(function() return localPlayer:GetNetworkPing() end)
+	local lead = math.min((ok and ping or 0.05) * 2 + HRP_EXTRA_LEAD, 0.4)
+	a.CFrame = (b.CFrame + vel * lead) * CFrame.new(GLUE_POS)
+	a.AssemblyLinearVelocity = vel                         -- move with them between frames
+	a.AssemblyAngularVelocity = Vector3.zero
+end
+
 local function setState(s)
 	if s ~= lastState then
 		lastState = s
@@ -80,6 +96,8 @@ end
 -- detach the physics link only (does not end the session)
 local function release()
 	if rotConn then rotConn:Disconnect() rotConn = nil end
+	for _, c in ipairs(methodConns) do c:Disconnect() end
+	methodConns = {}
 
 	setRep(attachedMy, nil)
 	setRep(attachedTheir, nil)
@@ -105,10 +123,25 @@ local function attach(a, b, hum)
 		end)
 	end
 
-	a.CFrame = CFrame.new(GLUE_POS)
-	zero(a)
-	setRep(a, a)
-	setRep(a, b)
+	if glueMethod == "HRP" then
+		local function snap() hrpSnap(a, b) end
+		-- re-snap before physics, after physics and before drawing
+		methodConns = {
+			RunService.Stepped:Connect(snap),
+			RunService.Heartbeat:Connect(snap),
+			RunService.RenderStepped:Connect(snap),
+		}
+		snap()
+	else
+		a.CFrame = CFrame.new(GLUE_POS)
+		zero(a)
+		setRep(a, a)
+		setRep(a, b)
+		-- unglue before each frame is drawn; the Heartbeat loop glues again after physics
+		methodConns = {
+			RunService.RenderStepped:Connect(function() setRep(a, nil) end),
+		}
+	end
 end
 
 -- spectate: we drive the camera CFrame ourselves (Scriptable), re-applied every frame after the
@@ -226,7 +259,7 @@ local function start(player)
 
 		if a ~= attachedMy or b ~= attachedTheir then
 			attach(a, b, hum)          -- first attach, or either of you respawned
-		else
+		elseif glueMethod ~= "HRP" then      -- HRP keeps itself glued (see attach)
 			a.CFrame = CFrame.new(GLUE_POS)
 			zero(a)
 			setRep(a, b)
@@ -834,8 +867,8 @@ local function round(obj, r)
 end
 
 local main = Instance.new("Frame")
-main.Size = UDim2.new(0, 270, 0, 326)
-main.Position = UDim2.new(0.5, -135, 0.5, -163)
+main.Size = UDim2.new(0, 270, 0, 362)
+main.Position = UDim2.new(0.5, -135, 0.5, -181)
 main.BackgroundColor3 = BG
 main.BorderSizePixel = 0
 main.Active = true
@@ -931,6 +964,57 @@ autoHitBtn.Size = UDim2.new(1, -24, 0, 30)
 local autoFarmBtn = mkButton("", false, 238)
 autoFarmBtn.Size = UDim2.new(1, -24, 0, 30)
 
+-- "Method" dropdown
+do
+	local METHODS = { "Glue", "HRP" }
+
+	local head = mkButton("", false, 274)
+	head.Size = UDim2.new(1, -24, 0, 30)
+
+	local list = Instance.new("Frame")
+	list.Size = UDim2.new(1, -24, 0, #METHODS * 28)
+	list.Position = UDim2.new(0, 12, 0, 306)
+	list.BackgroundColor3 = ROW
+	list.BorderSizePixel = 0
+	list.Visible = false
+	list.ZIndex = 5
+	list.Parent = main
+	round(list, 6)
+
+	local function paint()
+		head.Text = "Method: " .. glueMethod .. (list.Visible and "  ^" or "  v")
+	end
+
+	for i, name in ipairs(METHODS) do
+		local opt = Instance.new("TextButton")
+		opt.Size = UDim2.new(1, 0, 0, 28)
+		opt.Position = UDim2.new(0, 0, 0, (i - 1) * 28)
+		opt.BackgroundColor3 = FILL
+		opt.BorderSizePixel = 0
+		opt.Font = FONT
+		opt.TextSize = 13
+		opt.TextColor3 = GOLD
+		opt.Text = name
+		opt.ZIndex = 6
+		opt.Parent = list
+		round(opt, 6)
+		opt.MouseButton1Click:Connect(function()
+			if glueMethod ~= name then
+				release()            -- drop the old link, the next frame attaches with the new method
+				glueMethod = name
+			end
+			list.Visible = false
+			paint()
+		end)
+	end
+
+	head.MouseButton1Click:Connect(function()
+		list.Visible = not list.Visible
+		paint()
+	end)
+	paint()
+end
+
 local function paintGlue(on)
 	glueBtn.BackgroundColor3 = on and FILL_ON or FILL
 	glueBtn.TextColor3 = on and BG or GOLD
@@ -945,7 +1029,7 @@ paintToggle(autoFarmBtn, "Auto farm", autoFarmOn)
 
 local status = Instance.new("TextLabel")
 status.Size = UDim2.new(1, -24, 0, 42)
-status.Position = UDim2.new(0, 12, 0, 278)
+status.Position = UDim2.new(0, 12, 0, 314)
 status.BackgroundTransparency = 1
 status.Font = FONT
 status.TextSize = 12
